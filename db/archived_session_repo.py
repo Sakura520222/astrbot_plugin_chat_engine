@@ -45,6 +45,35 @@ class ArchivedSessionRepository:
             await session.refresh(row)
             return row
 
+    async def copy_archive(
+        self, session_key: str, archive_id: int
+    ) -> CEArchivedSession | None:
+        """Clone a snapshot without activating it or moving any image references."""
+        async with self._factory() as session:
+            source = await session.get(CEArchivedSession, archive_id)
+            if source is None or source.session_key != session_key:
+                return None
+            messages = json.loads(source.messages_json)
+            if not isinstance(messages, list) or any(
+                not isinstance(row, dict) for row in messages
+            ):
+                raise ValueError("Invalid archive messages")
+            now = _shanghai_now()
+            row = CEArchivedSession(
+                session_key=session_key,
+                title=f"副本 · {source.title or '未命名'}"[:256],
+                messages_json=source.messages_json,
+                message_count=len(messages),
+                prompt_tokens=source.prompt_tokens or 0,
+                completion_tokens=source.completion_tokens or 0,
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(row)
+            await session.commit()
+            await session.refresh(row)
+            return row
+
     async def list_by_session_key(self, session_key: str) -> list[CEArchivedSession]:
         """按 session_key 列出所有归档，按 updated_at 倒序（最新在前）。"""
         async with self._factory() as session:

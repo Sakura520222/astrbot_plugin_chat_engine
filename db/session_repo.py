@@ -139,21 +139,31 @@ class SessionRepository:
             return prev_count
 
     async def list_sessions(
-        self, page: int = 1, page_size: int = 50
+        self,
+        page: int = 1,
+        page_size: int = 50,
+        *,
+        query: str = "",
+        kind: str = "",
     ) -> tuple[list[dict], int]:
-        """分页列出所有会话。返回 (sessions, total_count)。"""
+        """List sessions and count matches before applying pagination."""
+        conditions = []
+        if query:
+            conditions.append(ChatSession.session_key.icontains(query, autoescape=True))
+        private = ChatSession.session_key.contains(":private:")
+        if kind in {"private", "group"}:
+            conditions.append(private if kind == "private" else ~private)
+
         async with self._factory() as session:
-            # 总数
             count_result = await session.execute(
-                select(func.count()).select_from(ChatSession)
+                select(func.count()).select_from(ChatSession).where(*conditions)
             )
             total = count_result.scalar_one()
-
-            # 分页查询
             offset = (page - 1) * page_size
             result = await session.execute(
                 select(ChatSession)
-                .order_by(ChatSession.updated_at.desc())
+                .where(*conditions)
+                .order_by(ChatSession.updated_at.desc(), ChatSession.session_key)
                 .offset(offset)
                 .limit(page_size)
             )

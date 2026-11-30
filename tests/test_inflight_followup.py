@@ -17,6 +17,7 @@ import pytest
 pytest.importorskip("astrbot")
 
 from astrbot_plugin_chat_engine.context.active_turn import ActiveTurnRegistry
+from astrbot_plugin_chat_engine.context.diagnostics import ReplyDiagnostics
 from astrbot_plugin_chat_engine.context.inflight import InflightManager
 from astrbot_plugin_chat_engine.debounce.manager import MessageDebouncer
 from astrbot_plugin_chat_engine.main import ChatEnginePlugin
@@ -191,6 +192,7 @@ def shutdown(p: ChatEnginePlugin) -> None:
 async def test_auto_followup_merges_inflight_messages():
     """M1 长回合期间 M2/M3 暂存，M1 完成后无需新消息自动合并处理。"""
     p = make_plugin()
+    p.diagnostics = ReplyDiagnostics()
     runner = FakeTurnRunner()
 
     async def long_tool_turn(idx, kwargs):
@@ -216,10 +218,19 @@ async def test_auto_followup_merges_inflight_messages():
     await deliver(p, "M2 再找一下千恋万花最新消息", "1942")
     await deliver(p, "M3 顺便看看天气预报", "1943")
     assert p.context_mgr.inflight_mgr.get_buffered_count(key) == 2
+    umo = "telegram:FriendMessage:user_1"
+    first = p.diagnostics.find(key, umo, "1942")
+    target = p.diagnostics.find(key, umo, "1943")
+    assert first["status"] == target["status"] == "buffered"
 
-    # 第 1 轮完成 → 自动追答窗口 → 第 2 轮完成
-    assert await wait_until(lambda: len(runner.calls) >= 2), "应自动发起第 2 轮"
-    await asyncio.sleep(0.3)  # 等待第 2 轮发送与收尾彻底结束
+    assert await wait_until(lambda: target["status"] == "handed_to_platform")
+    assert first["status"] == "batched"
+    assert first["batch_id"] == target["id"]
+    assert [step["status"] for step in first["steps"]] == ["buffered", "batched"]
+    assert [step["status"] for step in target["steps"]] == [
+        "buffered",
+        "handed_to_platform",
+    ]
 
     # 无逐条排队：恰好 2 轮；无消息丢失：M2/M3 均在第 2 轮合并输入中
     assert len(runner.calls) == 2

@@ -24,10 +24,11 @@ from astrbot_plugin_chat_engine.context.active_turn import (
     ActiveTurnRegistry,
     TurnPhase,
 )
+from astrbot_plugin_chat_engine.context.diagnostics import ReplyDiagnostics
 from astrbot_plugin_chat_engine.context.inflight import InflightMessage
 from astrbot_plugin_chat_engine.main import (
-    ChatEnginePlugin,
     _TURN_REDIRECTED,
+    ChatEnginePlugin,
     _tool_call_ctx,
 )
 
@@ -195,10 +196,14 @@ async def test_scenario_a_redirect_during_model_generation():
         "第 1 次模型请求应已发出"
     )
 
-    verdict = await ctrl.submit(make_msg("m2", "帮我搜索一下初雪樱"))
-    assert verdict == "redirect"
+    msg = make_msg("m2", "帮我搜索一下初雪樱")
+    p.diagnostics = ReplyDiagnostics()
+    trace = p.diagnostics.begin(msg.session_key, msg.umo, msg.message_id)
+    assert await p._try_submit_active_turn(msg.session_key, msg)
 
     outs, final = await turn_task
+    assert trace["status"] == "redirect"
+    assert [step["status"] for step in trace["steps"]] == ["redirect"]
 
     # 第 1 次请求被抢占、从未完成；第 2 次以包含 M2 的输入重试（同 Provider）
     assert len(provider.calls) == 2
@@ -239,10 +244,14 @@ async def test_scenario_b_steer_at_tool_boundary():
     assert await wait_until(tool_started.is_set), "工具应已开始执行"
     assert ctrl.phase is TurnPhase.TOOL_RUNNING
 
-    verdict = await ctrl.submit(make_msg("m3", "再找一下千恋万花最新消息"))
-    assert verdict == "steer"
+    msg = make_msg("m3", "再找一下千恋万花最新消息")
+    p.diagnostics = ReplyDiagnostics()
+    trace = p.diagnostics.begin(msg.session_key, msg.umo, msg.message_id)
+    assert await p._try_submit_active_turn(msg.session_key, msg)
 
     outs, final = await turn_task
+    assert trace["status"] == "steer"
+    assert [step["status"] for step in trace["steps"]] == ["steer"]
 
     # 工具恰好执行一次（结果保留，不因引导重放）
     assert executed == [("web_search", {"query": "初雪樱"})]

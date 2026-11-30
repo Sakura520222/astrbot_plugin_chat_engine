@@ -38,7 +38,7 @@ _MAGIC_BYTES: tuple[tuple[bytes, str | None, str], ...] = (
     (b"RIFF", 8, "image/webp"),  # bytes[8:12] == b"WEBP"
 )
 
-_VALID_TARGETS = ("bot", "sender", "mentioned", "user_id")
+_VALID_TARGETS = ("bot", "sender", "mentioned", "user_id", "group")
 
 
 class AvatarError(Exception):
@@ -78,9 +78,9 @@ def decode_data_url(data_url: str) -> bytes | None:
 
 @dataclass
 class AvatarTarget:
-    """解析后的头像目标。kind="bot" 时 uid 为 Bot 自身平台 ID。"""
+    """Resolved avatar target with its platform user or group identifier."""
 
-    kind: str  # "bot" | "user"
+    kind: str  # "bot" | "user" | "group"
     uid: str
 
 
@@ -119,11 +119,21 @@ def resolve_avatar_target(
     self_id: str,
     sender_id: str,
     at_targets: list[tuple[str, str]],
+    *,
+    group_id: str = "",
 ) -> tuple[AvatarTarget | None, str | None]:
-    """解析 get_avatar 的目标参数为具体用户。
+    """Resolve the requested avatar to a platform identifier.
+
+    Args:
+        target: Requested avatar target.
+        user_id: Explicit platform user ID supplied to the tool.
+        self_id: Bot's platform user ID.
+        sender_id: Current sender's platform user ID.
+        at_targets: User IDs and names mentioned in the current message.
+        group_id: Current group ID from the event, empty in private chats.
 
     Returns:
-        (AvatarTarget, None) 成功；(None, error_msg) 失败（错误消息直接回传 LLM）。
+        A resolved target or an error message to return to the model.
     """
     target = str(target or "").strip().lower()
     user_id = str(user_id or "").strip()
@@ -134,6 +144,11 @@ def resolve_avatar_target(
         return None, (
             f"Invalid target '{target}'. Use one of: {', '.join(_VALID_TARGETS)}."
         )
+    if target == "group":
+        group_id = str(group_id or "").strip()
+        if not group_id:
+            return None, 'target="group" requires a current group chat.'
+        return AvatarTarget(kind="group", uid=group_id), None
     if target == "user_id":
         if not user_id:
             return None, 'target="user_id" requires the user_id argument.'
@@ -170,11 +185,7 @@ def resolve_avatar_target(
 
 
 class AvatarCache:
-    """进程内头像缓存 {(platform_instance_id, platform_user_id): (ref, ts)}。
-
-    平台实例 + 平台用户 ID 作键，避免不同 Bot 账号 / 平台实例串用；
-    TTL 过期自动清除，容量上限淘汰最旧条目。
-    """
+    """TTL cache keyed by platform instance, user/group scope, and target ID."""
 
     def __init__(
         self,
@@ -183,9 +194,9 @@ class AvatarCache:
     ):
         self._ttl = ttl_sec
         self._max = max_entries
-        self._entries: dict[tuple[str, str], tuple[dict, float]] = {}
+        self._entries: dict[tuple[str, str, str], tuple[dict, float]] = {}
 
-    def get(self, key: tuple[str, str]) -> dict | None:
+    def get(self, key: tuple[str, str, str]) -> dict | None:
         """取缓存引用；TTL 过期返回 None 并清除该条目。"""
         entry = self._entries.get(key)
         if entry is None:
@@ -196,7 +207,7 @@ class AvatarCache:
             return None
         return ref
 
-    def put(self, key: tuple[str, str], ref: dict) -> None:
+    def put(self, key: tuple[str, str, str], ref: dict) -> None:
         if len(self._entries) >= self._max and key not in self._entries:
             oldest = min(self._entries, key=lambda k: self._entries[k][1])
             self._entries.pop(oldest, None)
@@ -348,31 +359,61 @@ async def _download_image_once(url: str) -> tuple[bytes, str]:
     return data, mime
 
 
-async def fetch_telegram_avatar_url(client, user_id: str) -> str:
-    """经 Telegram Bot API 获取用户头像的下载 URL。
+async def fetch_telegram_avatar_url(
+    client, target_id: str, *, is_group: bool = False
+) -> str:
+    """Resolve an avatar download URL through the Telegram Bot API.
 
-    client 为 python-telegram-bot 的 ExtBot（duck-typed，便于独立测试）。
+    Args:
+        client: Telegram bot client attached to the event.
+        target_id: Platform user or group ID. Group IDs may include a topic suffix.
+        is_group: Whether to request a chat photo instead of a user's profile photo.
+
+    Returns:
+        An HTTP(S) file URL supplied by the Bot API.
+
+    Raises:
+        AvatarError: The target, photo, client, or file URL is unavailable.
     """
     if client is None:
         raise AvatarError("Telegram client is unavailable on this event.")
-    try:
-        photos = await client.get_user_profile_photos(user_id=int(user_id), limit=1)
-    except (TypeError, ValueError):
-        raise AvatarError(f"Invalid Telegram user ID '{user_id}'.") from None
-    except Exception as e:
-        raise AvatarError(
-            f"Telegram getUserProfilePhotos failed: {type(e).__name__}"
-        ) from e
+    if is_group:
+        # AstrBot appends a topic ID, but the photo belongs to the parent chat.
+        try:
+            chat_id = int(target_id.split("#", 1)[0])
+        except ValueError:
+            raise AvatarError("Invalid Telegram group chat ID.") from None
+        if chat_id >= 0:
+            raise AvatarError("Invalid Telegram group chat ID.")
+        try:
+            chat = await client.get_chat(chat_id=chat_id)
+        except Exception as e:
+            raise AvatarError(f"Telegram getChat failed: {type(e).__name__}") from e
+        file_id = getattr(getattr(chat, "photo", None), "big_file_id", None)
+        if not file_id:
+            raise AvatarError("This Telegram group has no accessible chat photo.")
+    else:
+        try:
+            photos = await client.get_user_profile_photos(
+                user_id=int(target_id), limit=1
+            )
+        except (TypeError, ValueError):
+            raise AvatarError(f"Invalid Telegram user ID '{target_id}'.") from None
+        except Exception as e:
+            raise AvatarError(
+                f"Telegram getUserProfilePhotos failed: {type(e).__name__}"
+            ) from e
 
-    if not getattr(photos, "total_count", 0) or not getattr(photos, "photos", None):
-        raise AvatarError(
-            f"User {user_id} has no accessible profile photo on Telegram."
-        )
-    # 最新一张头像中取分辨率最大的 PhotoSize
-    sizes = photos.photos[0]
-    best = max(sizes, key=lambda s: getattr(s, "width", 0) or 0)
+        if not getattr(photos, "total_count", 0) or not getattr(photos, "photos", None):
+            raise AvatarError(
+                f"User {target_id} has no accessible profile photo on Telegram."
+            )
+        # Use the highest-resolution size of the most recent profile photo.
+        sizes = photos.photos[0]
+        best = max(sizes, key=lambda s: getattr(s, "width", 0) or 0)
+        file_id = best.file_id
     try:
-        file = await client.get_file(best.file_id)
+        file = await client.get_file(file_id)
     except Exception as e:
         raise AvatarError(f"Telegram getFile failed: {type(e).__name__}") from e
     url = getattr(file, "file_path", "") or ""
@@ -395,6 +436,10 @@ async def fetch_avatar(event, kind: str, uid: str) -> tuple[bytes, str]:
         platform = ""
 
     if platform == "aiocqhttp":
+        if kind == "group":
+            if not uid.isascii() or not uid.isdecimal() or uid.startswith("0"):
+                raise AvatarError("Invalid QQ group ID for avatar.")
+            return await download_image(f"https://p.qlogo.cn/gh/{uid}/{uid}/640")
         if kind != "bot" and not uid:
             raise AvatarError("Missing QQ user ID for avatar.")
         return await download_image(build_qq_avatar_url(uid))
@@ -406,7 +451,7 @@ async def fetch_avatar(event, kind: str, uid: str) -> tuple[bytes, str]:
                 "Telegram Bot API cannot fetch the bot's own avatar (API limitation)."
             )
         client = getattr(event, "client", None)
-        url = await fetch_telegram_avatar_url(client, uid)
+        url = await fetch_telegram_avatar_url(client, uid, is_group=kind == "group")
         return await download_image(url)
 
     raise AvatarError(
@@ -418,4 +463,6 @@ def describe_avatar_target(target: AvatarTarget) -> str:
     """工具返回消息中的目标描述。"""
     if target.kind == "bot":
         return "the bot itself"
+    if target.kind == "group":
+        return "the current group chat"
     return f"user {target.uid}"

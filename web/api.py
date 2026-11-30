@@ -6,12 +6,17 @@ handler 通过 register_web_api 注册,请求经 Dashboard 同源转发,
 """
 
 import json
+import re
 import traceback
+from collections.abc import Awaitable, Callable
+from datetime import timezone
+from typing import Any
 
 from astrbot.api import logger
 from astrbot.api.web import error_response, request
 
-from ..utils import shanghai_now_iso
+from ..proactive.reminders import REMINDER_STATUS
+from ..utils import SHANGHAI_TZ, shanghai_now_iso
 from ..utils.config import cfg_bool
 
 
@@ -268,10 +273,15 @@ class ChatWebAPI:
     # --- 会话 API ---
 
     async def list_sessions(self):
-        page = int(request.query.get("page", 1))
-        page_size = int(request.query.get("page_size", 50))
+        page = request.query.get("page", 1, type=int)
+        page_size = request.query.get("page_size", 50, type=int)
+        if page < 1 or page_size < 1:
+            return error_response("分页参数必须大于零", status_code=400)
+        page_size = min(page_size, 200)
+        query = request.query.get("query", "").strip()[:512]
+        kind = request.query.get("kind", "")
         sessions, total = await self.plugin.context_mgr.repo.list_sessions(
-            page, page_size
+            page, page_size, query=query, kind=kind
         )
         # 批量查询归档数量（单次 GROUP BY 查询，避免 N+1）
         session_keys = [s["session_key"] for s in sessions]
@@ -311,6 +321,7 @@ class ChatWebAPI:
         await self.plugin.context_mgr.inflight_mgr.reset_session(key)
         async with self.plugin.context_mgr.get_session_lock(key):
             cleared = await self.plugin.context_mgr.repo.clear_session(key)
+            await self.plugin.db.utility_repo.clear_digest(key)
         return {"ok": True, "cleared_messages": cleared}
 
     async def delete_session(self, key):
@@ -318,7 +329,125 @@ class ChatWebAPI:
         ok = await self.plugin.context_mgr.repo.delete_session(key)
         if not ok:
             return error_response("会话不存在", status_code=404)
+        await self.plugin.db.utility_repo.clear_digest(key)
         # 记忆不随会话删除，保留以供后续会话复用
+        return {"ok": True}
+
+    async def list_utility_sessions(self):
+        keys = (
+            self.plugin.diagnostics.keys()
+            | await self.plugin.db.utility_repo.session_keys()
+        )
+        return {"sessions": [{"session_key": key} for key in sorted(keys)]}
+
+    async def _utility_origins(self, key: str) -> list[str]:
+        if len(key) > 512:
+            return []
+        origins = self.plugin.diagnostics.origins(key)
+        origins.update(await self.plugin.db.utility_repo.origins(key))
+        proactive = self._get_proactive_mgr()
+        if proactive and (registered := proactive.get_session_settings(key).get("umo")):
+            origins.add(registered)
+        return sorted(umo for umo in origins if umo and len(umo) <= 1024)
+
+    async def get_utility(self, key):
+        origins = await self._utility_origins(key)
+        selected = request.query.get("umo", "")
+        umo = (
+            selected
+            if selected in origins
+            else (origins[0] if len(origins) == 1 and not selected else "")
+        )
+        result = {"origins": origins, "umo": umo}
+        if not umo:
+            return result
+        repo = self.plugin.db.utility_repo
+        policy = await repo.get_policy(umo)
+        active = await self.plugin.persona_mgr.get_active_persona(umo)
+        return {
+            **result,
+            "policy": {
+                "persona_id": policy.persona_id if policy else None,
+                "effective_persona": active.name,
+                "reply_instructions": policy.reply_instructions if policy else "",
+                "quiet_start": policy.quiet_start if policy else "",
+                "quiet_end": policy.quiet_end if policy else "",
+                "digest_enabled": bool(policy and policy.digest_enabled),
+            },
+            "diagnostics": self.plugin.diagnostics.recent(key, umo),
+            "reminders": [
+                {
+                    "id": row.id,
+                    "text": row.text,
+                    "status": row.status,
+                    "status_label": REMINDER_STATUS.get(row.status, row.status),
+                    "due_at": row.due_at.replace(tzinfo=timezone.utc)  # noqa: UP017
+                    .astimezone(SHANGHAI_TZ)
+                    .isoformat(),
+                }
+                for row in await repo.list_reminders(key, umo=umo)
+            ],
+        }
+
+    async def update_policy(self, key):
+        data = await request.json(default=None)
+        if not isinstance(data, dict):
+            return error_response("无效的设置", status_code=400)
+        umo = data.get("umo")
+        if not isinstance(umo, str) or umo not in await self._utility_origins(key):
+            return error_response("请选择已识别的会话来源", status_code=400)
+        persona_id = data.get("persona_id")
+        if persona_id is not None and (
+            type(persona_id) is not int
+            or not 0 < persona_id <= 2147483647
+            or not await self.plugin.db.persona_repo.get_by_id(persona_id)
+        ):
+            return error_response("所选人格不存在", status_code=400)
+        start, end = data.get("quiet_start", ""), data.get("quiet_end", "")
+        if (
+            not all(
+                isinstance(val, str)
+                and (not val or re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", val))
+                for val in (start, end)
+            )
+            or bool(start) != bool(end)
+            or (start and start == end)
+        ):
+            return error_response(
+                "请填写两个不同的免打扰时间，或同时留空", status_code=400
+            )
+        instructions = data.get("reply_instructions", "")
+        if not isinstance(instructions, str) or len(instructions) > 2000:
+            return error_response("回复规则最多 2000 字", status_code=400)
+        digest = data.get("digest_enabled", False)
+        if type(digest) is not bool or (
+            digest and umo.split(":", 2)[1:2] != ["GroupMessage"]
+        ):
+            return error_response("只有群聊能开启摘要", status_code=400)
+        await self.plugin.db.utility_repo.set_policy(
+            key,
+            umo,
+            persona_id=persona_id,
+            quiet_start=start,
+            quiet_end=end,
+            digest_enabled=digest,
+            reply_instructions=instructions.strip(),
+        )
+        return {"ok": True}
+
+    async def cancel_reminder(self, key, id):
+        data = await request.json(default=None)
+        umo = data.get("umo") if isinstance(data, dict) else None
+        if (
+            not isinstance(umo, str)
+            or umo not in await self._utility_origins(key)
+            or not re.fullmatch(r"[0-9a-f]{12}", id)
+        ):
+            return error_response("无效的会话或提醒编号", status_code=400)
+        if not await self.plugin.db.utility_repo.transition(
+            key, id, "pending", "cancelled", umo=umo
+        ):
+            return error_response("没有这条待发提醒，或它已开始发送", status_code=409)
         return {"ok": True}
 
     async def llm_preview(self, key):
@@ -343,11 +472,19 @@ class ChatWebAPI:
                 else:
                     contexts.append(msg)
 
+            origins = await self._utility_origins(key)
+            selected = request.query.get("umo", "")
+            umo = (
+                selected
+                if selected in origins
+                else (origins[0] if not selected and len(origins) == 1 else None)
+            )
+
             # 模态过滤
             modalities = []
             provider = None
             try:
-                provider = self.plugin.context.get_using_provider()
+                provider = self.plugin._get_provider_with_fallback(umo)
                 modalities = await self.plugin.context_mgr.get_modalities(provider)
             except Exception:
                 pass
@@ -364,7 +501,9 @@ class ChatWebAPI:
             # System prompt
             system_prompt = ""
             try:
-                system_prompt = await self.plugin.persona_mgr.get_system_prompt()
+                system_prompt = await self.plugin.persona_mgr.get_system_prompt(
+                    umo or ""
+                )
             except Exception:
                 pass
 
@@ -395,6 +534,8 @@ class ChatWebAPI:
 
             result = {
                 "session_key": key,
+                "umo": umo,
+                "origins": origins,
                 "provider": (
                     provider.meta().id
                     if provider and hasattr(provider, "meta")
@@ -468,6 +609,20 @@ class ChatWebAPI:
             if archive.updated_at
             else None,
         }
+
+    async def copy_archive(self, key, id):
+        if not re.fullmatch(r"[0-9]{1,10}", id) or not 0 < int(id) <= 2147483647:
+            return error_response("无效的归档 ID", status_code=400)
+        async with self.plugin.context_mgr.get_session_lock(key):
+            try:
+                archive = await self.plugin.db.archived_session_repo.copy_archive(
+                    key, int(id)
+                )
+            except (ValueError, TypeError):
+                return error_response("归档消息数据损坏，无法复制", status_code=422)
+        if archive is None:
+            return error_response("此会话下没有该归档", status_code=404)
+        return {"ok": True, "id": archive.id, "title": archive.title}
 
     async def restore_archive(self, key, id):
         """恢复归档会话到活跃状态（WebUI 版本，不走 LLM 标题生成）"""
@@ -809,6 +964,23 @@ class ChatWebAPI:
             return error_response(str(e), status_code=500)
 
 
+def _keyed_route_handler(
+    handler: Callable[..., Awaitable[Any]],
+) -> Callable[..., Awaitable[Any]]:
+    """Dispatch a session key carried as UTF-8 hex instead of a raw path."""
+
+    async def keyed_handler(encoded_key: str, **params):
+        if not re.fullmatch(r"(?:[0-9a-f]{2}){1,2048}", encoded_key):
+            return error_response("无效的会话标识", status_code=400)
+        try:
+            key = bytes.fromhex(encoded_key).decode("utf-8")
+        except UnicodeDecodeError:
+            return error_response("无效的会话标识", status_code=400)
+        return await handler(key, **params)
+
+    return keyed_handler
+
+
 def register_web_api_routes(plugin) -> None:
     """向 AstrBot Dashboard 注册全部插件 Web API 路由。
 
@@ -826,6 +998,15 @@ def register_web_api_routes(plugin) -> None:
         ("/api/personas/<id>/delete", api.delete_persona, ["POST"]),
         ("/api/personas/<id>/set_default", api.set_default_persona, ["POST"]),
         # --- 会话(长路由在前,通配在后) ---
+        ("/api/utility/sessions", api.list_utility_sessions, ["GET"]),
+        ("/api/sessions/<path:key>/utility", api.get_utility, ["GET"]),
+        ("/api/sessions/<path:key>/policy", api.update_policy, ["POST"]),
+        (
+            "/api/sessions/<path:key>/reminders/<id>/cancel",
+            api.cancel_reminder,
+            ["POST"],
+        ),
+        ("/api/sessions/<path:key>/archives/<id>/copy", api.copy_archive, ["POST"]),
         ("/api/sessions/<path:key>/llm-preview", api.llm_preview, ["GET"]),
         (
             "/api/sessions/<path:key>/archives/<id>/restore",
@@ -890,3 +1071,13 @@ def register_web_api_routes(plugin) -> None:
         ctx.register_web_api(
             f"{prefix}{route}", handler, methods, f"ChatEngine {route}"
         )
+        if "/<path:key>" in route:
+            keyed_route = route.replace("/api/", "/api/keyed/", 1).replace(
+                "<path:key>", "<encoded_key>"
+            )
+            ctx.register_web_api(
+                f"{prefix}{keyed_route}",
+                _keyed_route_handler(handler),
+                methods,
+                f"ChatEngine {keyed_route}",
+            )

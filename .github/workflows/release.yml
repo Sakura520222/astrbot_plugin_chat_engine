@@ -40,19 +40,25 @@ jobs:
       - name: Extract changelog
         if: steps.check.outputs.exists == 'false'
         id: changelog
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
         run: |
           python3 << 'PYEOF'
-          import re, sys
+          import os
+          import re
+          from pathlib import Path
+          from uuid import uuid4
 
-          with open("CHANGELOG.md", encoding="utf-8") as f:
-              content = f.read()
+          version = os.environ["RELEASE_VERSION"]
+          content = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          heading = rf"^## \[{re.escape(version)}\] - \d{{4}}-\d{{2}}-\d{{2}}[ \t]*\n"
+          match = re.search(heading + r"(.*?)(?=^## \[|\Z)", content, re.MULTILINE | re.DOTALL)
+          if not match or not (body := match[1].strip()):
+              raise SystemExit(f"Add a dated changelog entry for {version} before releasing.")
 
-          pattern = r"^## \[.*?\] - \d{4}-\d{2}-\d{2}\s*\n(.*?)(?=\n^## \[|\Z)"
-          m = re.search(pattern, content, re.MULTILINE | re.DOTALL)
-          if m:
-              print(m.group(1).rstrip())
-          else:
-              print("No changelog entry found.")
+          delimiter = f"CHANGELOG_{uuid4().hex}"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"body<<{delimiter}\n{body}\n{delimiter}", file=output)
           PYEOF
 
       - name: Build package
@@ -88,7 +94,7 @@ jobs:
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: "v${{ steps.meta.outputs.version }}"
-          body: "${{ steps.changelog.outputs.stdout }}"
+          body: ${{ steps.changelog.outputs.body }}
           files: |
             ${{ env.artifact }}
           draft: false

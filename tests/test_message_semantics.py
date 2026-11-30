@@ -18,13 +18,16 @@
 """
 
 import asyncio
+import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 pytest.importorskip("astrbot")
 
 from astrbot_plugin_chat_engine.context.active_turn import ActiveTurnRegistry
+from astrbot_plugin_chat_engine.context.diagnostics import ReplyDiagnostics
 from astrbot_plugin_chat_engine.context.inflight import (
     InflightManager,
     InflightMessage,
@@ -614,6 +617,7 @@ async def test_pipeline_passive_record_keeps_mention_relation():
 async def test_debounce_bystander_does_not_steal_reply_target():
     """场景 6: A @Bot 后 B @C 并入同一防抖窗口，回复目标仍是 A。"""
     p, repo = make_plugin()
+    p.diagnostics = ReplyDiagnostics()
     runner = TurnRecorder()
     p._execute_llm_turn = runner
     ev_a = make_event(
@@ -650,6 +654,16 @@ async def test_debounce_bystander_does_not_steal_reply_target():
     # 多条消息时显式标注本轮回复目标（可信元数据），目标不被旁观者改变
     assert "〔本轮回复目标 Alice(u1)" in content
     assert "Bob(u2)" not in content.split("〔本轮回复目标")[1].split("〕")[0]
+    key = p.context_mgr.build_session_key(ev_a)
+    active = p.diagnostics.find(key, ev_a.unified_msg_origin, "m300")
+    passive = p.diagnostics.find(key, ev_b.unified_msg_origin, "m301")
+    assert await wait_until(lambda: active["status"] == "handed_to_platform")
+    assert passive["status"] == "batched" and passive["batch_id"] == active["id"]
+    assert [step["status"] for step in passive["steps"]] == [
+        "not_triggered",
+        "batch_passive",
+        "batched",
+    ]
     shutdown(p)
 
 
@@ -769,7 +783,7 @@ class ProviderStub(Provider):
 def _async_const(value):
     """返回固定值的 async 函数（persona 桩）。"""
 
-    async def _getter():
+    async def _getter(*_args, **_kwargs):
         return value
 
     return _getter
@@ -798,6 +812,9 @@ async def test_provider_request_carries_semantics_and_fallback_consistency():
         chain=[At(qq=BOT_ID, name=BOT_NAME), Plain("这个问题主模型可能挂")],
         is_at_or_wake=True,
     )
+    p.diagnostics = ReplyDiagnostics()
+    key = p.context_mgr.build_session_key(ev)
+    p.diagnostics.begin(key, ev.unified_msg_origin, "m600")
     sem = extract_message_semantics(ev, True)
     sem.trigger = TRIGGER_AT_BOT
     sent: list[str] = []
@@ -823,6 +840,11 @@ async def test_provider_request_carries_semantics_and_fallback_consistency():
     assert len(primary.calls) == 1 and len(fallback.calls) == 1
     assert response == "fallback 回复"
     assert sent == ["fallback 回复"]
+    (trace,) = p.diagnostics.recent(key, ev.unified_msg_origin)
+    assert [(attempt["id"], attempt["status"]) for attempt in trace["providers"]] == [
+        ("primary", "error"),
+        ("fallback", "ok"),
+    ]
 
     for prov in (primary, fallback):
         contexts = prov.calls[0]["contexts"]
@@ -834,7 +856,11 @@ async def test_provider_request_carries_semantics_and_fallback_consistency():
         assert "直接@Bot 是" in last["content"]
         assert f"触发 {TRIGGER_AT_BOT}" in last["content"]
         # 系统提示包含群聊消息头说明（可信边界声明）
-        assert "群聊消息头说明" in prov.calls[0]["system_prompt"]
+        prompt = prov.calls[0]["system_prompt"]
+        assert "群聊消息头说明" in prompt
+        assert "/ce_remind <minutes> <text>" in prompt
+        assert "Do not schedule it yourself" in prompt
+        assert "schedule_reply" not in prompt
 
     # 持久化：user 行 + assistant 行，user 行保留 semantics
     saved = repo.store["aiocqhttp:g100"]
@@ -959,7 +985,7 @@ class StubProactiveContext:
 
 def make_proactive(tmp_path, context_messages):
     config = {"enable_proactive": False, "proactive_ai_judge_context_messages": 10}
-    provider = ProviderStub("prov", response_text="我插一句")
+    provider = ProviderStub("prov", response_text='{"message":"我插一句"}')
     ctx_mgr = StubProactiveContextMgr(context_messages)
     mgr = ProactiveManager(
         config=config,
@@ -998,21 +1024,100 @@ async def test_proactive_judge_and_generation_share_context_view(tmp_path):
     assert "[assistant]: 〔AI主动发言〕哈哈加油" in judge_view
 
 
-@pytest.mark.asyncio
-async def test_proactive_send_tags_assistant_message(tmp_path):
-    """主动回复落库带〔AI主动发言〕可信标注，不伪装为应答用户。"""
+@pytest.mark.parametrize("fenced", [False, True])
+async def test_proactive_send_tags_assistant_message(tmp_path, fenced):
     messages = [
         {"role": "observed", "message_id": "o1", "content": "Bob(u2)说：这游戏真难"}
     ]
     mgr, provider, ctx_mgr = make_proactive(tmp_path, messages)
-    sent = await mgr._send_proactive(
-        "aiocqhttp:g100", "测试触发", include_reason=True, force_reply=False
+    reply = "我上周也卡在这里（最后那关最难）。"
+    completion = json.dumps({"message": reply}, ensure_ascii=False)
+    provider._response_text = f"```json\n{completion}\n```" if fenced else completion
+
+    assert await mgr._send_proactive("aiocqhttp:g100", "测试触发")
+
+    assert '{"message": null}' in provider.calls[0]["system_prompt"]
+    assert mgr._context.sent == [reply]
+    assert ctx_mgr.saved == [{"role": "assistant", "content": f"〔AI主动发言〕{reply}"}]
+
+
+@pytest.mark.parametrize(
+    "completion",
+    [
+        "（判断：群里自然冷场30分钟，没有值得接的话头，选择沉默）",
+        "（决定保持安静，没必要再刷存在感）",
+        '{"message":"（判断：没什么可说，选择沉默）"}',
+        '{"message":"（决定保持安静，没必要再刷存在感）"}',
+        '{"message":"（不插话）"}',
+        r'{"message":"我也试过。\n<think>Maybe stay quiet.</think>"}',
+        '{"message":"我也试过。（思考过程：其实不该插话）"}',
+        '{"message":null}',
+        '{"message":"  "}',
+        '{"message":false}',
+        '[ ["message", "不应该发送"] ]',
+        '{"message":null,"message":"不应该发送"}',
+        '{"message":"不应该发送","analysis":"选择不插话"}',
+        'Reasoning: stay silent.\n```json\n{"message":"不应该发送"}\n```',
+        '{"message":"不应该发送"}\n（选择不插话）',
+        '{"message":"Truncated',
+    ],
+)
+async def test_proactive_drops_unvalidated_output_before_sending(tmp_path, completion):
+    mgr, provider, ctx_mgr = make_proactive(tmp_path, [])
+    key = "aiocqhttp:g100"
+    provider._response_text = completion
+    session = mgr._sessions[key]
+    session["round_count"] = 4
+    mgr._split_fn = Mock(side_effect=AssertionError("Invalid output reached splitting"))
+    mgr._save_registry = AsyncMock()
+
+    assert not await mgr._send_proactive(key, "timeout")
+
+    assert not mgr._context.sent
+    assert not ctx_mgr.saved
+    assert session["round_count"] == 4
+    mgr._split_fn.assert_not_called()
+    mgr._save_registry.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("decision", "completion", "expected_calls", "reply"),
+    [
+        ("NO", "unused", 1, None),
+        ("YES（其实不该插话）", "unused", 1, None),
+        ("I considered YES, but will stay quiet", "unused", 1, None),
+        ("YES", '{"message":null}', 2, None),
+        ("YES", "（决定保持安静）", 2, None),
+        (" yes\n", '{"message":"（笑）我也试过这个。"}', 2, "（笑）我也试过这个。"),
+    ],
+)
+async def test_ai_judge_only_cools_down_after_valid_reply(
+    tmp_path, decision, completion, expected_calls, reply
+):
+    mgr, provider, ctx_mgr = make_proactive(
+        tmp_path, [{"role": "user", "content": "text"}]
     )
-    assert sent is True
-    assert len(ctx_mgr.saved) == 1
-    saved = ctx_mgr.saved[0]
-    assert saved["role"] == "assistant"
-    assert saved["content"].startswith("〔AI主动发言〕")
+    key = "aiocqhttp:g100"
+    provider.text_chat = AsyncMock(
+        side_effect=[SimpleNamespace(completion_text=t) for t in (decision, completion)]
+    )
+    mgr._schedule_cooldown_wakeup = Mock()
+
+    await mgr._ai_judge_and_reply(key)
+
+    assert provider.text_chat.await_count == expected_calls
+    assert bool(mgr._sessions[key]["ai_judge_cooldown_until"]) is (reply is not None)
+    if reply is None:
+        assert not mgr._context.sent
+        assert not ctx_mgr.saved
+        mgr._schedule_cooldown_wakeup.assert_not_called()
+    else:
+        assert "Trigger reason" not in provider.text_chat.await_args.kwargs["prompt"]
+        assert mgr._context.sent == [reply]
+        assert ctx_mgr.saved == [
+            {"role": "assistant", "content": f"〔AI主动发言〕{reply}"}
+        ]
+        mgr._schedule_cooldown_wakeup.assert_called_once_with(key, 300)
 
 
 # =====================================================================
@@ -1230,3 +1335,74 @@ def test_render_reply_marker_variants():
     id_only = ReplyContextInfo(message_id="5")
     assert render_reply_marker(id_only) == "未记录的消息 5"
     assert render_reply_marker(None) == ""
+
+
+async def test_quiet_hours_skip_generation_and_recheck_before_sending(tmp_path):
+    mgr, provider, _ = make_proactive(tmp_path, [{"role": "user", "content": "text"}])
+    key = "aiocqhttp:g100"
+    umo = "inst1:GroupMessage:g100"
+
+    async def quiet_always(origin):
+        assert origin == umo
+        return True
+
+    mgr._quiet_hours = quiet_always
+    assert not await mgr._judge_should_reply(key)
+    assert not await mgr._send_proactive(key, "timeout")
+    assert not provider.calls
+
+    async def scoped_prompt(origin):
+        assert origin == umo
+        return "A session-specific persona."
+
+    mgr._persona_mgr = SimpleNamespace(get_system_prompt=scoped_prompt)
+
+    async def became_quiet(origin):
+        assert origin == umo
+        return bool(provider.calls)
+
+    mgr._quiet_hours = became_quiet
+    assert not await mgr._send_proactive(key, "timeout")
+    assert len(provider.calls) == 1
+    assert "A session-specific persona." in provider.calls[0]["system_prompt"]
+    assert not mgr._context.sent
+
+
+async def test_incoming_event_records_exact_origin_without_triggering_reply():
+    p, _ = make_plugin({"enable_message_debounce": False})
+    p.debouncer = None
+    record_origin = AsyncMock()
+    p.db = SimpleNamespace(utility_repo=SimpleNamespace(remember_origin=record_origin))
+    event = make_event("A passive message")
+
+    await deliver(p, event)
+
+    assert event.unified_msg_origin == "inst1:GroupMessage:g100"
+    record_origin.assert_awaited_once_with("aiocqhttp:g100", event.unified_msg_origin)
+
+
+async def test_reply_diagnostics_preserve_partial_output_status():
+    primary = ProviderStub("primary")
+    fallback = ProviderStub("fallback")
+    p, _ = make_turn_plugin([primary, fallback], fallback_ids=["fallback"])
+    p.diagnostics = ReplyDiagnostics()
+
+    async def emit_then_fail(**kwargs):
+        yield "text", "Partial reply"
+        raise RuntimeError("Model turn failed after producing output")
+
+    p._llm_call_with_tools = emit_then_fail
+    ev = make_event("test partial output", mid="partial", group=False)
+    await deliver(p, ev)
+
+    key = p.context_mgr.build_session_key(ev)
+    row = p.diagnostics.find(key, ev.unified_msg_origin, "partial")
+    assert [step["status"] for step in row["steps"]] == [
+        "preparing",
+        "calling",
+        "partial",
+    ]
+    assert row["status"] == "partial"
+    assert [(attempt["id"], attempt["status"]) for attempt in row["providers"]] == [
+        ("primary", "error")
+    ]

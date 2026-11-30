@@ -21,7 +21,7 @@ import re
 import time as _time
 import uuid
 from collections.abc import Awaitable, Callable
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 import emoji as _emoji_lib
 
@@ -45,6 +45,8 @@ from .context.active_turn import (
     TurnPhase,
     build_user_row,
 )
+from .context.diagnostics import ReplyDiagnostics
+from .context.group_digest import generate_digest
 from .context.inflight import InflightMessage
 from .context.manager import ChatContextManager
 from .context.semantics import (
@@ -57,6 +59,7 @@ from .context.semantics import (
 )
 from .context.token_counter import TokenEstimator
 from .db.engine import ChatEngineDB
+from .db.utility_repo import in_quiet_hours
 from .debounce.manager import MessageDebouncer
 from .image_gen import ImageGenError, OpenAIImageClient
 from .image_gen.avatar import (
@@ -72,6 +75,7 @@ from .image_gen.avatar import (
 from .memory.manager import MemoryManager
 from .persona.manager import ChatPersonaManager
 from .proactive.manager import ProactiveManager
+from .proactive.reminders import REMINDER_STATUS, ReminderManager
 from .tools.command_dispatcher import CommandDispatcher
 from .tools.manager import ChatToolManager
 from .tools.scanner import ToolScanner
@@ -136,7 +140,7 @@ _TURN_REDIRECTED = object()
     "astrbot_plugin_chat_engine",
     "车厘子小樱",
     "完全替代 AstrBot 自带聊天功能，独立实现上下文管理、用户识别、多会话管理、人格系统、Tool Calls、上下文压缩、记忆系统和 Dashboard 管理面板。",
-    "1.4.7",
+    "1.5.0",
 )
 class ChatEnginePlugin(Star):
     """Chat Engine 插件主类"""
@@ -148,6 +152,10 @@ class ChatEnginePlugin(Star):
     _SESSION_CMD_SWITCH = re.compile(r"^/?switch\s+(\d+)$", re.IGNORECASE)
     _SESSION_CMD_CLEAR = re.compile(r"^/?clear$", re.IGNORECASE)
     _SESSION_CMD_STATS = re.compile(r"^/?stats$", re.IGNORECASE)
+    _UTILITY_CMD = re.compile(
+        r"^/?(ce_remind|ce_reminders|ce_cancel|ce_digest)(?:\s+(.*))?$", re.I | re.S
+    )
+    _REMINDER_REQUEST = re.compile(r"^提醒我\s*([0-9]{1,4})\s*分钟后(.*)$", re.S)
 
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -158,6 +166,8 @@ class ChatEnginePlugin(Star):
         self.tool_mgr: ChatToolManager = None
         self.memory_mgr: MemoryManager = None
         self.proactive_mgr: ProactiveManager = None
+        self.reminders: ReminderManager | None = None
+        self.diagnostics = ReplyDiagnostics()
         self.debouncer: MessageDebouncer = None
         self.image_client: OpenAIImageClient | None = None
         self.cmd_dispatcher: CommandDispatcher = None
@@ -456,7 +466,9 @@ class ChatEnginePlugin(Star):
             return self.context.get_using_provider()
 
         # 初始化管理器
-        self.persona_mgr = ChatPersonaManager(self.db.persona_repo)
+        self.persona_mgr = ChatPersonaManager(
+            self.db.persona_repo, self.db.utility_repo
+        )
         self.context_mgr = ChatContextManager(
             session_repo=self.db.session_repo,
             persona_repo=self.db.persona_repo,
@@ -520,6 +532,8 @@ class ChatEnginePlugin(Star):
                     memory_mgr=self.memory_mgr,
                     clean_fn=self._clean_response,
                     split_fn=self._split_response,
+                    quiet_hours=self._is_quiet,
+                    scoped_provider_getter=self._get_provider_with_fallback,
                 )
                 await self.proactive_mgr.initialize()
                 logger.info("[ChatEngine] 主动回复系统已初始化")
@@ -572,12 +586,16 @@ class ChatEnginePlugin(Star):
 
         # 注册 Dashboard 插件 Pages Web API(认证继承 Dashboard)
         register_web_api_routes(self)
+        self.reminders = ReminderManager(self.db.utility_repo, self._send_reminder)
+        self.reminders.start()
 
         logger.info("[ChatEngine] 初始化完成, WebAPI 已注册至 Dashboard 插件页")
 
     async def terminate(self):
         """插件停用/重载时调用"""
         logger.info("[ChatEngine] 正在关闭...")
+        if self.reminders:
+            await self.reminders.close()
         if self.memory_mgr:
             await self.memory_mgr.close()
         if self.proactive_mgr:
@@ -589,6 +607,22 @@ class ChatEnginePlugin(Star):
         logger.info("[ChatEngine] 已关闭")
 
     # 消息拦截 — 核心处理流程
+
+    async def _send_reminder(self, umo: str, text: str) -> bool:
+        from astrbot.core.message.message_event_result import MessageChain
+
+        return await self.context.send_message(umo, MessageChain([Plain(text)]))
+
+    async def _is_quiet(self, umo: str) -> bool:
+        policy = await self.db.utility_repo.get_policy(umo)
+        return bool(
+            policy
+            and in_quiet_hours(
+                policy.quiet_start,
+                policy.quiet_end,
+                datetime.now(SHANGHAI_TZ).strftime("%H:%M"),
+            )
+        )
 
     async def _try_submit_active_turn(
         self, session_key: str, msg: InflightMessage
@@ -614,6 +648,12 @@ class ChatEnginePlugin(Star):
             return False
         verdict = await ctrl.submit(msg)
         if verdict in ("redirect", "steer"):
+            journal = getattr(self, "diagnostics", None)
+            if journal:
+                ReplyDiagnostics.note(
+                    journal.find(session_key, msg.umo, str(msg.message_id or "")),
+                    verdict,
+                )
             logger.info(
                 f"[ActiveTurn] 会话 {session_key} 消息已进入活跃回合: {verdict}"
             )
@@ -630,11 +670,24 @@ class ChatEnginePlugin(Star):
         #  官方 AI 与本插件双重回复。本插件接管全部聊天流程，任何路径都不应恢复。
         event.should_call_llm(True)
 
+        trace = None
         try:
             #  预检查
             message_text = (event.message_str or "").strip()
             sender = event.get_sender_name() or event.get_sender_id() or "unknown"
             is_group = self.context_mgr.is_group_message(event)
+            journal = getattr(self, "diagnostics", None)
+            message_id = str(getattr(event.message_obj, "message_id", "") or "")
+            origin_key = self.context_mgr.build_session_key(event)
+            umo = event.unified_msg_origin
+            if journal:
+                trace = journal.begin(origin_key, umo, message_id)
+            db = getattr(self, "db", None)
+            if db is not None:
+                try:
+                    await db.utility_repo.remember_origin(origin_key, umo)
+                except Exception:
+                    logger.warning("[ChatEngine] Could not persist the session origin")
             is_at = event.is_at_or_wake_command
             # 是否触发回复（策略判定）与消息语义（@对象/引用/触发方式）
             # 分开提取：@其他用户 ≠ @Bot，未要求 @Bot 的配置不虚构提及状态
@@ -674,6 +727,7 @@ class ChatEnginePlugin(Star):
             has_image = any(isinstance(comp, Image) for comp in event.get_messages())
 
             if not message_text:
+                ReplyDiagnostics.note(trace, "image_only" if has_image else "empty")
                 if has_image:
                     # In-flight 拦截: 会话正在执行 AI 请求时，符合触发条件的纯图片消息
                     # 暂存为下次引导，不等待会话锁
@@ -713,6 +767,7 @@ class ChatEnginePlugin(Star):
                                     f"[Inflight] 会话 {img_key} 正在执行 AI 请求，"
                                     f"纯图片消息已暂存为下次引导"
                                 )
+                                ReplyDiagnostics.note(trace, "buffered")
                                 return
 
                     # 纯图片消息: 作为被动消息存入上下文，不触发 LLM
@@ -757,6 +812,7 @@ class ChatEnginePlugin(Star):
                     event, message_text
                 )
                 if session_cmd_result is not None:
+                    ReplyDiagnostics.note(trace, "command")
                     yield event.plain_result(session_cmd_result)
                     event.stop_event()
                     return
@@ -782,13 +838,31 @@ class ChatEnginePlugin(Star):
                     break
 
             if has_command_handler:
+                ReplyDiagnostics.note(trace, "passthrough")
                 logger.info(
                     "[ChatEngine] 检测到命令处理器, 跳过，交给其他插件或框架处理"
                 )
                 return
 
+            if (
+                trace
+                and 0 < len(message_id) <= 128
+                and 0 < len(event.unified_msg_origin) <= 1024
+                and is_group
+                and not message_text.startswith("/")
+                and event.get_sender_id() != event.get_self_id()
+                and (should_respond or self._cfg_bool("enable_passive_record", False))
+            ):
+                try:
+                    await self.db.utility_repo.record_digest(
+                        event.unified_msg_origin, message_id, message_text[:600]
+                    )
+                except Exception:
+                    logger.warning("[ChatEngine] Could not record a group recap source")
+
             # 判断是否应该响应 (群聊未@Bot时跳过)
             if not should_respond:
+                ReplyDiagnostics.note(trace, "not_triggered")
                 passive_key = self.context_mgr.build_session_key(event)
                 # 被动消息优先并入活跃防抖缓冲（不重置计时器、不计满载）。
                 # 仅当本会话已有激活消息开启的活跃缓冲时才并入；否则回退到被动记录。
@@ -814,6 +888,7 @@ class ChatEnginePlugin(Star):
                         "semantics": semantics,
                     }
                     if self.debouncer.try_add_passive(_passive_key, _passive_data):
+                        ReplyDiagnostics.note(trace, "batch_passive")
                         logger.info(f"[Debounce] 被动消息已并入: {_passive_key}")
                         return
 
@@ -855,6 +930,7 @@ class ChatEnginePlugin(Star):
                             await self.context_mgr.record_passive_message(
                                 passive_key, passive_msg
                             )
+                            ReplyDiagnostics.note(trace, "recorded")
                             logger.debug(f"[ChatEngine] 被动记录消息到 {passive_key}")
                         except Exception as e:
                             logger.debug(f"[ChatEngine] 被动记录失败: {e}")
@@ -910,6 +986,7 @@ class ChatEnginePlugin(Star):
                 if await self.context_mgr.inflight_mgr.try_handle_inflight(
                     session_key, _inflight_msg
                 ):
+                    ReplyDiagnostics.note(trace, "buffered")
                     logger.info(
                         f"[Inflight] 会话 {session_key} 正在执行 AI 请求，"
                         f"消息已暂存（本轮结束后自动处理）"
@@ -935,6 +1012,7 @@ class ChatEnginePlugin(Star):
                     "sender_id": event.get_sender_id() or "unknown",
                     "semantics": semantics,
                 }
+                ReplyDiagnostics.note(trace, "debounced")
                 _force = await self.debouncer.add_message(_debounce_key, _debounce_data)
                 # 用户真实消息开启了新防抖窗口：自动追答连续轮数计数清零
                 # （被暂存的消息不经过此处，不会清零，保证追答上限有效）
@@ -1039,6 +1117,7 @@ class ChatEnginePlugin(Star):
                     await self.context_mgr.inflight_mgr.add_inflight_message(
                         session_key, _race_msg
                     )
+                    ReplyDiagnostics.note(trace, "buffered")
                     logger.info(
                         f"[Inflight] 会话 {session_key} 并发竞态，消息已暂存（本轮结束后自动处理）"
                     )
@@ -1069,6 +1148,8 @@ class ChatEnginePlugin(Star):
                     if not _yield_queue:
                         yield event.plain_result("❌ LLM 调用失败或未返回有效响应。")
                 else:
+                    if _yield_queue:
+                        ReplyDiagnostics.note(trace, "handed_to_framework")
                     # 分段发送延迟
                     for _idx, _result in enumerate(_yield_queue):
                         yield _result
@@ -1090,6 +1171,8 @@ class ChatEnginePlugin(Star):
                         await self._maybe_followup_inflight(session_key)
 
         except Exception as e:
+            if trace is None or trace["status"] != "partial":
+                ReplyDiagnostics.note(trace, "failed")
             logger.error(f"[ChatEngine] 顶层异常: {e}", exc_info=True)
             try:
                 yield event.plain_result(f"❌ ChatEngine 异常: {type(e).__name__}")
@@ -1200,6 +1283,14 @@ class ChatEnginePlugin(Star):
         Returns:
             LLM 响应文本，或 None 表示失败/无需进一步处理。
         """
+        journal = getattr(self, "diagnostics", None)
+        trace = (
+            journal.find(session_key, umo, str(user_msg.get("message_id") or ""))
+            if journal
+            else None
+        )
+        ReplyDiagnostics.note(trace, "preparing")
+        memory_hits: list[dict] = []
         # === 会话执行权仲裁（可重入）: 调用方已持有时仅加深计数 ===
         enable_inflight = self._cfg_bool("enable_inflight_guidance", True)
         stage_gen: int | None = None
@@ -1212,6 +1303,7 @@ class ChatEnginePlugin(Star):
         if enable_inflight:
             if not await self.context_mgr.inflight_mgr.acquire_session(session_key):
                 logger.warning(f"{log_tag} 会话执行权获取失败（并发竞态），跳过本轮")
+                ReplyDiagnostics.note(trace, "busy")
                 return None
             # 活跃回合控制器: 本回合期间新消息经 Redirect/Steer 实时进入
             # 当前逻辑回合，而非等待回合结束后独立回复
@@ -1278,7 +1370,7 @@ class ChatEnginePlugin(Star):
                 logger.info(f"{log_tag} 已加载 {len(context_messages)} 条上下文消息")
 
                 # 构建系统 Prompt
-                system_prompt = await self.persona_mgr.get_system_prompt()
+                system_prompt = await self.persona_mgr.get_system_prompt(umo)
                 if log_tag == "[ChatEngine]":
                     logger.info(f"{log_tag} System prompt 长度: {len(system_prompt)}")
 
@@ -1287,12 +1379,17 @@ class ChatEnginePlugin(Star):
                 )
                 if context_prefix:
                     system_prompt = context_prefix + "\n\n" + system_prompt
+                system_prompt += (
+                    "\n\nChat Engine creates reminders only from explicit chat commands. "
+                    "If the current user asks for a reminder, show `/ce_remind <minutes> <text>` "
+                    "(1–1440 minutes). Do not schedule it yourself or claim it was created."
+                )
 
                 # 注入记忆
                 if self.memory_mgr:
                     try:
                         memory_text = await self.memory_mgr.get_memory_prompt(
-                            session_key, query=user_text
+                            session_key, query=user_text, hits=memory_hits
                         )
                         if memory_text:
                             system_prompt += f"\n\n{memory_text}"
@@ -1336,6 +1433,7 @@ class ChatEnginePlugin(Star):
                 providers = self._get_chat_providers_with_fallback(umo, log_tag=log_tag)
                 if not providers:
                     logger.warning(f"{log_tag} 未找到 LLM Provider")
+                    ReplyDiagnostics.note(trace, "no_provider")
                     return None
 
                 _sent_any = (
@@ -1364,6 +1462,7 @@ class ChatEnginePlugin(Star):
                         tool_set,
                     )
                     if hooked is None:
+                        ReplyDiagnostics.note(trace, "hook_stopped")
                         return ""
                     system_prompt, tool_set = hooked
                     # 钩子可能移除了工具（如索引未就绪时 meme_manager 会移除
@@ -1380,6 +1479,10 @@ class ChatEnginePlugin(Star):
                         if hasattr(provider, "meta")
                         else f"#{_p_idx}"
                     )
+                    attempt = {"id": str(_provider_id), "status": "preparing"}
+                    if trace is not None:
+                        trace["providers"].append(attempt)
+                    attempt_start = _time.monotonic()
                     try:
                         # 模态过滤（不同 Provider 可能支持不同模态，每轮重算）
                         modalities = await self.context_mgr.get_modalities(provider)
@@ -1437,6 +1540,14 @@ class ChatEnginePlugin(Star):
                         # 每轮重置 tool_call 上下文，避免上轮失败的中间状态污染
                         _tool_call_ctx.set(_ToolCallContext())
 
+                        attempt["status"] = "calling"
+                        ReplyDiagnostics.note(trace, "calling")
+                        if trace is not None:
+                            trace["memory"] = [
+                                hit
+                                for hit in memory_hits
+                                if f"[id:{hit['id']}]" in system_prompt
+                            ]
                         async for _st, _sd in self._llm_call_with_tools(
                             provider=provider,
                             system_prompt=system_prompt,
@@ -1462,6 +1573,7 @@ class ChatEnginePlugin(Star):
 
                         # 判定本轮结果：None / err 视为失败
                         if final_response is None:
+                            attempt["status"] = "no_response"
                             last_err = "LLM 返回 None"
                             # 已注入本回合的引导消息放回队首，随下一候选重注入
                             # （不随 Provider 失败丢失，也不重复消费）
@@ -1478,6 +1590,7 @@ class ChatEnginePlugin(Star):
                             hasattr(final_response, "role")
                             and final_response.role == "err"
                         ):
+                            attempt["status"] = "error"
                             last_err = (
                                 f"LLM 错误: "
                                 f"{getattr(final_response, 'completion_text', '未知')}"
@@ -1492,12 +1605,14 @@ class ChatEnginePlugin(Star):
                             continue
 
                         # 成功
+                        attempt["status"] = "ok"
                         used_provider = provider
                         if _llm_ctx:
                             turned_final = list(_llm_ctx.turned_messages)
                         break
 
                     except Exception as e:
+                        attempt["status"] = "error"
                         last_err = e
                         _fail_ctx = _tool_call_ctx.get()
                         if turn_ctrl is not None and _fail_ctx is not None:
@@ -1508,6 +1623,7 @@ class ChatEnginePlugin(Star):
                                 f"{log_tag} 已发送内容后调用异常，上抛: {e}",
                                 exc_info=True,
                             )
+                            ReplyDiagnostics.note(trace, "partial")
                             raise
                         logger.warning(
                             f"{log_tag} Provider[{_p_idx}] {_provider_id} 调用异常: "
@@ -1515,17 +1631,24 @@ class ChatEnginePlugin(Star):
                             exc_info=True,
                         )
                         continue
+                    finally:
+                        attempt["elapsed_ms"] = round(
+                            (_time.monotonic() - attempt_start) * 1000
+                        )
                 else:
                     # for-else: 所有候选均失败
+                    ReplyDiagnostics.note(trace, "model_failed")
                     logger.error(f"{log_tag} 所有 Provider 均失败: {last_err}")
                     return None
 
                 # 到这里：要么成功，要么 _sent_any 后中途失败（final_response 可能无效）
                 if final_response is None:
+                    ReplyDiagnostics.note(trace, "partial")
                     logger.warning(f"{log_tag} 已发送部分内容但未获得最终响应")
                     return None
 
                 if hasattr(final_response, "role") and final_response.role == "err":
+                    ReplyDiagnostics.note(trace, "partial")
                     err_text = getattr(final_response, "completion_text", "未知错误")
                     logger.error(f"{log_tag} LLM 错误: {err_text}")
                     return None
@@ -1540,6 +1663,7 @@ class ChatEnginePlugin(Star):
                             logger.info(
                                 f"{log_tag} LLM 响应钩子终止了事件，放弃本轮发送"
                             )
+                            ReplyDiagnostics.note(trace, "hook_stopped")
                             return ""
                     except Exception as e:
                         logger.warning(f"{log_tag} LLM 响应钩子广播异常: {e}")
@@ -1729,6 +1853,7 @@ class ChatEnginePlugin(Star):
                                 used_provider,
                                 self.persona_mgr,
                                 self.context_mgr,
+                                umo=umo,
                             )
 
                         await self.memory_mgr.on_turn_complete(
@@ -1736,6 +1861,7 @@ class ChatEnginePlugin(Star):
                             used_provider,
                             self.persona_mgr,
                             self.context_mgr,
+                            umo=umo,
                         )
                     except Exception as e:
                         logger.warning(f"{log_tag} 记忆追踪失败: {e}")
@@ -1750,6 +1876,15 @@ class ChatEnginePlugin(Star):
                     except Exception as e:
                         logger.debug(f"{log_tag} 主动回复管理失败: {e}")
 
+            ReplyDiagnostics.note(
+                trace,
+                "processed"
+                if response_text
+                or _sent_any
+                or _decorating_components
+                or _has_result_chain
+                else "no_output",
+            )
             return response_text
         finally:
             if enable_inflight:
@@ -2307,6 +2442,23 @@ class ChatEnginePlugin(Star):
         )
         umo = target["umo"]
         last_event = target["event"]
+        journal = getattr(self, "diagnostics", None)
+        trace = (
+            journal.find(session_key, umo, str(target.get("message_id") or ""))
+            if journal
+            else None
+        )
+        if journal:
+            for message in messages:
+                if message is not target:
+                    row = journal.find(
+                        session_key,
+                        message.get("umo", ""),
+                        str(message.get("message_id") or ""),
+                    )
+                    ReplyDiagnostics.note(row, "batched")
+                    if row and trace:
+                        row["batch_id"] = trace["id"]
         target_sem: MessageSemantics | None = target.get("semantics")
 
         # === 会话执行权仲裁: 防抖定时器独立调用，不能绕过 in-flight 机制 ===
@@ -2361,6 +2513,9 @@ class ChatEnginePlugin(Star):
                 return
 
         _turn_ok = False
+        response_text = None
+        sent_any = False
+        failed_send = False
         try:
             # 1. 合并消息
             combined_text, combined_images = self._merge_debounced_messages(messages)
@@ -2402,14 +2557,27 @@ class ChatEnginePlugin(Star):
             if target_sem is not None:
                 user_msg["semantics"] = target_sem.to_dict()
 
+            async def _send(components):
+                nonlocal sent_any, failed_send
+                try:
+                    sent = await self.context.send_message(
+                        umo, MessageChain(components)
+                    )
+                except Exception:
+                    failed_send = True
+                    raise
+                sent_any |= bool(sent)
+                failed_send |= not sent
+                return sent
+
             # 3. 回调: 通过 send_message 发送 LLM 输出
             async def _send_text(seg_text, is_first, quote_id, has_more=False):
                 if is_first and quote_id:
-                    chain = MessageChain([Reply(id=quote_id), Plain(seg_text)])
+                    components = [Reply(id=quote_id), Plain(seg_text)]
                     logger.info(f"[Debounce] 引用回复: quote_msg_id={quote_id}")
                 else:
-                    chain = MessageChain([Plain(seg_text)])
-                sent = await self.context.send_message(umo, chain)
+                    components = [Plain(seg_text)]
+                sent = await _send(components)
                 if not sent:
                     logger.warning(f"[Debounce] 发送失败: {session_key}")
                 # 分段发送延迟（仅在有后续段时执行）
@@ -2419,10 +2587,10 @@ class ChatEnginePlugin(Star):
                         await asyncio.sleep(delay_ms / 1000)
 
             async def _send_chain(components):
-                await self.context.send_message(umo, MessageChain(components))
+                await _send(components)
 
             async def _send_image(comp):
-                await self.context.send_message(umo, MessageChain([comp]))
+                await _send([comp])
 
             # 4. 调用共享 LLM 处理流程（Provider 选择与失败重试由其内部处理）
             response_text = await self._execute_llm_turn(
@@ -2444,6 +2612,10 @@ class ChatEnginePlugin(Star):
         except Exception as e:
             logger.error(f"[Debounce] 顶层异常: {e}", exc_info=True)
         finally:
+            if failed_send:
+                ReplyDiagnostics.note(trace, "send_failed")
+            elif sent_any and response_text is not None:
+                ReplyDiagnostics.note(trace, "handed_to_platform")
             if _turn_acquired:
                 await self.context_mgr.inflight_mgr.release_session(session_key)
                 # 回合成功结束后，自动处理期间暂存的消息（无需用户再发消息）
@@ -2896,6 +3068,15 @@ class ChatEnginePlugin(Star):
         """
         text = message_text.strip()
 
+        if utility := self._UTILITY_CMD.fullmatch(text):
+            return await self._handle_utility_command(
+                event, utility[1].lower(), (utility[2] or "").strip()
+            )
+        if reminder := self._REMINDER_REQUEST.fullmatch(text):
+            return await self._handle_utility_command(
+                event, "ce_remind", f"{reminder[1]} {reminder[2].lstrip(' ，,：:')}"
+            )
+
         # /new
         if self._SESSION_CMD_NEW.match(text):
             return await self._cmd_new(event)
@@ -2919,6 +3100,84 @@ class ChatEnginePlugin(Star):
             return await self._cmd_stats(event)
 
         return None
+
+    async def _handle_utility_command(
+        self, event: AstrMessageEvent, command: str, args: str
+    ) -> str:
+        if error := self._check_session_cmd_permission(event):
+            return error
+        key = self.context_mgr.build_session_key(event)
+        umo = event.unified_msg_origin
+        if not umo or len(umo) > 1024 or len(key) > 512:
+            return "无法识别当前会话。"
+        repo = self.db.utility_repo
+        if command == "ce_remind":
+            match = re.fullmatch(r"([0-9]{1,4})\s+(.+)", args, re.S)
+            if (
+                not match
+                or not 1 <= int(match[1]) <= 1440
+                or not 1 <= len(match[2].strip()) <= 300
+            ):
+                return "用法：/ce_remind <1–1440 分钟> <提醒内容（最多 300 字）>"
+            if event.get_platform_name() in ("qq_official", "qqofficial"):
+                return "当前平台不支持此提醒方式。"
+            due = datetime.now(timezone.utc) + timedelta(minutes=int(match[1]))  # noqa: UP017
+            ident = await repo.create_reminder(
+                key, umo, match[2].strip(), due.replace(tzinfo=None)
+            )
+            if not ident:
+                return "此会话已有 20 条待发提醒，请取消一条后再试。"
+            return f"已设提醒：{due.astimezone(SHANGHAI_TZ):%m-%d %H:%M}（上海时间），编号 {ident}。"
+        if command == "ce_reminders":
+            if args:
+                return "用法：/ce_reminders"
+            lines = []
+            for row in (await repo.list_reminders(key, umo=umo))[:20]:
+                due = row.due_at.replace(tzinfo=timezone.utc).astimezone(SHANGHAI_TZ)  # noqa: UP017
+                lines.append(
+                    f"{row.id} · {due:%m-%d %H:%M} · {REMINDER_STATUS[row.status]}：{row.text[:45]}"
+                )
+            return (
+                "最近提醒（上海时间，待发送优先）：\n" + "\n".join(lines)
+                if lines
+                else "当前会话没有提醒。"
+            )
+        if command == "ce_cancel":
+            if not re.fullmatch(r"[0-9a-f]{12}", args):
+                return "用法：/ce_cancel <提醒编号>"
+            cancelled = await repo.transition(
+                key, args, "pending", "cancelled", umo=umo
+            )
+            return "已取消提醒。" if cancelled else "没有这条待发提醒，或它已开始发送。"
+
+        if not self.context_mgr.is_group_message(event):
+            return "请在群里使用这个命令。"
+        if args and (not re.fullmatch(r"[0-9]{1,2}", args) or not 1 <= int(args) <= 60):
+            return "用法：/ce_digest [条数]。可填 1 到 60，不填默认取 30 条。"
+        policy = await repo.get_policy(umo)
+        if not policy or not policy.digest_enabled:
+            return "请先在管理页的「会话规则」里开启「群聊摘要」。"
+        sources = await repo.digest_sources(umo, int(args) if args else 30)
+        if not sources:
+            return (
+                "还没有可用于摘要的消息。开启后才开始记录。"
+                "要记下没触发回复的消息，请打开「被动记录群聊消息」。"
+            )
+        provider = self._get_provider_with_fallback(umo)
+        if not provider:
+            return "没有可用的聊天模型，暂时生成不了摘要。"
+        try:
+            result = await generate_digest(provider, sources)
+        except Exception:
+            logger.warning("[ChatEngine] Group recap generation failed")
+            return "没能生成摘要，请稍后再试。"
+        policy = await repo.get_policy(umo)
+        if not policy or not policy.digest_enabled:
+            return "群聊摘要已关闭。"
+        retained = {item["id"] for item in await repo.digest_sources(umo, 60)}
+        if any(item["id"] not in retained for item in sources):
+            return "用于摘要的消息变了，请再发一次命令。"
+        return result
 
     def _check_session_cmd_permission(self, event: AstrMessageEvent) -> str | None:
         """检查会话命令权限。返回 None 表示通过，返回字符串为拒绝原因。"""
@@ -2970,7 +3229,9 @@ class ChatEnginePlugin(Star):
                 return f"未命名会话 ({shanghai_now_iso()[:16].replace('T', ' ')})"
 
             # 构建命名 prompt — 使用激活人格的 system prompt
-            persona_prompt = await self.persona_mgr.get_system_prompt()
+            persona_prompt = await self.persona_mgr.get_system_prompt(
+                event.unified_msg_origin, include_rules=False
+            )
             naming_prompt = (
                 f"{persona_prompt}\n\n"
                 "请根据以下对话内容，生成一个简短的话题标题（不超过20个字）。"
@@ -3185,6 +3446,9 @@ class ChatEnginePlugin(Star):
 
         async with self.context_mgr.get_session_lock(session_key):
             cleared_count = await self.context_mgr.repo.clear_session(session_key)
+            await self.db.utility_repo.clear_digest(
+                session_key, umo=event.unified_msg_origin
+            )
             await self.context_mgr.inflight_mgr.reset_session(session_key)
 
         logger.info(
@@ -3269,19 +3533,18 @@ class ChatEnginePlugin(Star):
 
     @staticmethod
     def _build_memory_tool_guidance() -> str:
-        """构建记忆工具和主动回复工具的使用指引，注入到 system prompt 中。"""
+        """Build usage guidance for memory, quote, and image viewing tools."""
         return """
 
 ## Tool Usage Guide
 
-You have access to memory tools (save_memory, search_memory, update_memory, delete_memory), proactive reply tools (schedule_reply), quote reply tool (reply_with_quote), and image viewing tool (view_image). Use them proactively:
+You have access to memory tools (save_memory, search_memory, update_memory, delete_memory), a quote reply tool (reply_with_quote), and an image viewing tool (view_image). Use them as follows:
 
 - **save_memory**: When the user shares personal preferences, habits, important facts, or explicitly says things like "记住了", "记住", "别忘了", "记住这个". Choose type="long_term" for persistent facts (preferences, identity) or type="short_term" for temporary context (current topic, recent plans).
   - **pinned="true"**: Use for standing rules or instructions that must ALWAYS be active regardless of topic (e.g. "user wants responses under 30 chars", "always reply in a cute tone"). Pinned memories bypass semantic search and are injected every turn.
 - **search_memory**: Before answering questions about the user's preferences or past discussions, search your long-term memory for relevant context.
 - **update_memory**: When the user corrects or updates previously remembered information.
 - **delete_memory**: When the user explicitly asks to forget something.
-- **schedule_reply**: When the user asks you to remind them later, when you want to follow up on a topic, or when saying things like "一会提醒我", "过XX分钟告诉我". Also use when the conversation naturally suggests a follow-up would be welcome.
 - **reply_with_quote**: When you want to reply to a specific earlier message in the conversation. Each user message is tagged with `[msg:ID]` — call `reply_with_quote(message_id)` first, then generate your reply text. It will be sent as a quoted reply on the platform. Use this when directly addressing a specific past message (e.g. answering an earlier question, confirming something the user said). Do NOT overuse — only when there is a clear reference target.
 - **view_image**: When you see [Image] placeholders in historical context and need to see the actual image content, call `view_image(message_id)` to load it. Use `view_image(message_id="last")` to view the session's most recent reference image again (the image you generated or the avatar you fetched). The image will be injected into your context. Use this when the image content is relevant to your response (e.g. user asks about an earlier image, or you need visual context to answer a question).
 
@@ -3296,7 +3559,7 @@ Important: Memory tools are per-session. Each memory should contain exactly one 
 
 - **generate_image**: When the user asks you to draw, paint, create, design, or generate an image (e.g. "画一只猫", "帮我画张图", "生成一张夕阳的图片", "画个头像"), call `generate_image(prompt)`. The image is sent directly to the user — you only need to briefly acknowledge, do NOT try to render the image as text. Decide the prompt language and content yourself based on the user's request. Only call this tool when the user explicitly wants an image — do not invoke it for purely textual questions.
 - **edit_image**: When the user provides or references an existing image and asks to modify, remix, redesign, or transform it (e.g. "把这张图背景换成海边", "参考这张图重画", "改一下这张", "去掉呆毛"), call `edit_image(message_id, prompt)`. Pick the reference image smartly: if the user is replying to / referencing the image you just generated or sent in your previous turn, use `message_id="last"`; otherwise use the [msg:ID] of the message carrying the reference image (current message's [msg:ID] if it has the image, else the historical [msg:ID]). The result is sent directly to the user and becomes the new "last" image. Multiple reference images in one message are supported (multi-image fusion).
-- **get_avatar**: When the user wants an avatar fetched, seen, described, or restyled (e.g. "把 Bot 的头像改成赛博朋克风格", "描述一下我的头像", "把 @某人 的头像做成动漫风"), call `get_avatar` first. Choose the target: the bot's own avatar → `target="bot"`; the requester's own avatar → `target="sender"`; a user @-mentioned in the current message → `target="mentioned"` (if several distinct users are mentioned, call again with `target="user_id"` and the exact ID — do not guess); an explicit platform user ID → `target="user_id"`. The fetched avatar is injected into your context, so you can describe or check it right away; it also becomes the latest reference image — restyle or remix it with `edit_image(message_id="last", prompt=...)` (do NOT ask the user to upload the avatar again and do NOT use generate_image for this). Fetch two avatars consecutively (e.g. bot + user) and a single edit_image("last") call fuses them. Set `send_to_chat=true` ONLY when the user asks to see the original avatar in the chat. Fetching avatars does not consume the image quota.
+- **get_avatar**: When the user wants an avatar fetched, seen, described, or restyled (e.g. "把 Bot 的头像改成赛博朋克风格", "描述一下我的头像", "把 @某人 的头像做成动漫风", "发一下本群头像"), call `get_avatar` first. Choose the target: the bot's own avatar → `target="bot"`; the requester's own avatar → `target="sender"`; a user @-mentioned in the current message → `target="mentioned"` (if several distinct users are mentioned, call again with `target="user_id"` and the exact ID — do not guess); an explicit platform user ID → `target="user_id"`; the current group chat's own avatar (not a member's) → `target="group"`. The fetched avatar is injected into your context, so you can describe or check it right away; it also becomes the latest reference image — restyle or remix it with `edit_image(message_id="last", prompt=...)` (do NOT ask the user to upload the avatar again and do NOT use generate_image for this). Fetch two avatars consecutively (e.g. bot + user) and a single edit_image("last") call fuses them. Set `send_to_chat=true` ONLY when the user asks to see the original avatar in the chat. Fetching avatars does not consume the image quota.
 """
 
     @filter.llm_tool(name="save_memory")
@@ -3395,36 +3658,6 @@ Important: Memory tools are per-session. Each memory should contain exactly one 
         except Exception as e:
             logger.error(f"[ChatEngine] delete_memory 工具失败: {e}")
             return f"Delete failed: {type(e).__name__}"
-
-    # 主动回复工具 — LLM Tool Call
-
-    @filter.llm_tool(name="schedule_reply")
-    async def tool_schedule_reply(
-        self,
-        event: AstrMessageEvent,
-        delay_minutes: str,
-        reason: str,
-    ):
-        """Schedule a proactive message to be sent to the user after a delay.
-        Use this when you want to follow up, remind, or check in with the user later.
-
-        Args:
-            delay_minutes(string): Minutes to wait before sending. Min 1, max 1440 (24h).
-            reason(string): Why you want to follow up. Helps generate the right message.
-        """
-        if not self.proactive_mgr:
-            return "Proactive replies are not enabled."
-        session_key = self.context_mgr.build_session_key(event)
-        try:
-            mins = int(delay_minutes)
-            return await self.proactive_mgr.schedule_reply(
-                session_key,
-                mins,
-                reason,
-            )
-        except Exception as e:
-            logger.error(f"[ChatEngine] schedule_reply 工具失败: {e}")
-            return f"Schedule failed: {type(e).__name__}"
 
     # 消息引用回复工具 — LLM Tool Call
 
@@ -4131,8 +4364,9 @@ Important: Memory tools are per-session. Each memory should contain exactly one 
         user_id: str = "",
         send_to_chat: bool = False,
     ):
-        """Fetch an avatar image (the bot's own or a user's) from the chat platform,
-        save it as this session's latest reference image, and inject it into your
+        """Fetch the bot's, a user's, or the current group's avatar from the platform.
+
+        Save it as this session's latest reference image and inject it into your
         context so you can see and describe it directly.
         To restyle or remix an avatar afterwards: edit_image(message_id="last", prompt=...).
         Fetching an avatar does NOT consume the image generation quota.
@@ -4143,14 +4377,15 @@ Important: Memory tools are per-session. Each memory should contain exactly one 
                 "mentioned" = a user @-mentioned in the current message — if several
                 distinct users are mentioned, do NOT guess, call again with
                 target="user_id" and the exact ID;
-                "user_id" = the user with the given platform user ID.
+                "user_id" = the user with the given platform user ID;
+                "group" = the current group chat itself (not a group member).
             user_id(string): Platform user ID, required only when target="user_id".
             send_to_chat(boolean): true to also send the original avatar to the chat.
         """
         target = str(target or "").strip().lower()
         user_id = str(user_id or "").strip()
-        if target not in ("bot", "sender", "mentioned", "user_id"):
-            return f"Invalid target '{target}'. Use one of: bot, sender, mentioned, user_id."
+        if target not in ("bot", "sender", "mentioned", "user_id", "group"):
+            return f"Invalid target '{target}'. Use one of: bot, sender, mentioned, user_id, group."
         if target == "user_id" and not user_id:
             return 'target="user_id" requires the user_id argument.'
 
@@ -4164,28 +4399,34 @@ Important: Memory tools are per-session. Each memory should contain exactly one 
             return "Avatar storage is unavailable."
         session_key = self.context_mgr.build_session_key(event)
 
-        try:
-            self_id = str(event.get_self_id() or "")
-        except Exception:
-            self_id = ""
-        try:
-            sender_id = str(event.get_sender_id() or "")
-        except Exception:
-            sender_id = ""
-        at_targets = extract_at_targets(event.get_messages())
+        group_id = self_id = sender_id = ""
+        at_targets = []
+        if target == "group":
+            group_id = event.get_group_id()
+        else:
+            try:
+                self_id = str(event.get_self_id() or "")
+            except Exception:
+                self_id = ""
+            try:
+                sender_id = str(event.get_sender_id() or "")
+            except Exception:
+                sender_id = ""
+            at_targets = extract_at_targets(event.get_messages())
 
         avatar_target, err = resolve_avatar_target(
-            target, user_id, self_id, sender_id, at_targets
+            target, user_id, self_id, sender_id, at_targets, group_id=group_id
         )
         if err:
             return err
 
-        # 缓存键 = 平台实例 ID + 平台用户 ID，避免跨实例 / 跨账号串用
+        # Group and user identifiers can overlap on the same platform instance.
         try:
             platform_instance = str(event.get_platform_id() or "")
         except Exception:
             platform_instance = ""
-        cache_key = (platform_instance, avatar_target.uid)
+        scope = "group" if avatar_target.kind == "group" else "user"
+        cache_key = (platform_instance, scope, avatar_target.uid)
 
         image_bytes = b""
         mime = ""

@@ -8,6 +8,7 @@
 import asyncio
 import base64
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from aiohttp import web
@@ -122,6 +123,20 @@ def test_resolve_target_user_id():
     assert t is None and "requires the user_id" in err
 
 
+def test_resolve_target_group_uses_current_group_id():
+    target, err = resolve_avatar_target(
+        " GROUP ", "777", "999", "111", [("222", "Member")], group_id="12345"
+    )
+    assert err is None
+    assert target.kind == "group" and target.uid == "12345"
+
+
+def test_resolve_target_group_rejects_private_chat():
+    target, err = resolve_avatar_target("group", "777", "999", "111", [])
+    assert target is None
+    assert err == 'target="group" requires a current group chat.'
+
+
 def test_resolve_target_invalid():
     t, err = resolve_avatar_target("everyone", "", "999", "111", [])
     assert t is None and "Invalid target" in err
@@ -188,33 +203,37 @@ def test_merge_ref_append_caps():
 
 def test_cache_put_get_roundtrip():
     cache = AvatarCache()
-    cache.put(("p1", "111"), {"image_id": 1})
-    assert cache.get(("p1", "111")) == {"image_id": 1}
-    assert cache.get(("p1", "222")) is None
-    assert cache.get(("p2", "111")) is None
+    cache.put(("p1", "user", "111"), {"image_id": 1})
+    assert cache.get(("p1", "user", "111")) == {"image_id": 1}
+    assert cache.get(("p1", "user", "222")) is None
+    assert cache.get(("p2", "user", "111")) is None
+    assert cache.get(("p1", "group", "111")) is None
+    cache.put(("p1", "group", "111"), {"image_id": 2})
+    assert cache.get(("p1", "group", "111")) == {"image_id": 2}
+    assert cache.get(("p1", "user", "111")) == {"image_id": 1}
 
 
 def test_cache_ttl_expiry():
     cache = AvatarCache(ttl_sec=0.01)
-    cache.put(("p1", "111"), {"image_id": 1})
+    cache.put(("p1", "user", "111"), {"image_id": 1})
     import time as _t
 
     _t.sleep(0.03)
-    assert cache.get(("p1", "111")) is None
+    assert cache.get(("p1", "user", "111")) is None
 
 
 def test_cache_max_entries_evicts_oldest():
     cache = AvatarCache(max_entries=2)
-    cache.put(("p1", "1"), {"image_id": 1})
+    cache.put(("p1", "user", "1"), {"image_id": 1})
     import time as _t
 
     _t.sleep(0.005)
-    cache.put(("p1", "2"), {"image_id": 2})
+    cache.put(("p1", "user", "2"), {"image_id": 2})
     _t.sleep(0.005)
-    cache.put(("p1", "3"), {"image_id": 3})
-    assert cache.get(("p1", "1")) is None  # 最旧被淘汰
-    assert cache.get(("p1", "2")) == {"image_id": 2}
-    assert cache.get(("p1", "3")) == {"image_id": 3}
+    cache.put(("p1", "user", "3"), {"image_id": 3})
+    assert cache.get(("p1", "user", "1")) is None  # 最旧被淘汰
+    assert cache.get(("p1", "user", "2")) == {"image_id": 2}
+    assert cache.get(("p1", "user", "3")) == {"image_id": 3}
 
 
 # --- 下载校验（本地 aiohttp 测试服务）---
@@ -373,6 +392,75 @@ async def test_telegram_avatar_invalid_user_id():
         await fetch_telegram_avatar_url(_tg_client(), "not-a-number")
 
 
+@pytest.mark.parametrize("group_id", ["-10012345", "-10012345#42"])
+async def test_fetch_telegram_group_avatar_uses_chat_photo(monkeypatch, group_id):
+    url = "https://example.invalid/group.jpg"
+    client = SimpleNamespace(
+        get_chat=AsyncMock(
+            return_value=SimpleNamespace(photo=SimpleNamespace(big_file_id="big-photo"))
+        ),
+        get_file=AsyncMock(return_value=SimpleNamespace(file_path=url)),
+    )
+    event = SimpleNamespace(get_platform_name=lambda: "telegram", client=client)
+    download = AsyncMock(return_value=(b"group photo", "image/jpeg"))
+    monkeypatch.setattr(av, "download_image", download)
+
+    assert await fetch_avatar(event, "group", group_id) == (
+        b"group photo",
+        "image/jpeg",
+    )
+    client.get_chat.assert_awaited_once_with(chat_id=-10012345)
+    client.get_file.assert_awaited_once_with("big-photo")
+    download.assert_awaited_once_with(url)
+
+
+async def test_fetch_telegram_group_avatar_missing_photo():
+    client = SimpleNamespace(
+        get_chat=AsyncMock(return_value=SimpleNamespace(photo=None)),
+        get_file=AsyncMock(),
+    )
+    event = SimpleNamespace(get_platform_name=lambda: "telegram", client=client)
+
+    with pytest.raises(AvatarError, match="no accessible chat photo"):
+        await fetch_avatar(event, "group", "-10012345")
+    client.get_file.assert_not_awaited()
+
+
+@pytest.mark.parametrize("group_id", ["12345", "invalid"])
+async def test_fetch_telegram_group_avatar_requires_a_group_id(group_id):
+    client = SimpleNamespace(get_chat=AsyncMock())
+    event = SimpleNamespace(get_platform_name=lambda: "telegram", client=client)
+
+    with pytest.raises(AvatarError, match="Invalid Telegram group chat ID"):
+        await fetch_avatar(event, "group", group_id)
+    client.get_chat.assert_not_awaited()
+
+
+@pytest.mark.parametrize("group_id", ["", "12345/path", "１２３４５", "0"])
+async def test_fetch_qq_group_avatar_rejects_invalid_ids(monkeypatch, group_id):
+    event = SimpleNamespace(get_platform_name=lambda: "aiocqhttp")
+    download = AsyncMock()
+    monkeypatch.setattr(av, "download_image", download)
+
+    with pytest.raises(AvatarError, match="Invalid QQ group ID"):
+        await fetch_avatar(event, "group", group_id)
+    download.assert_not_awaited()
+
+
+@pytest.mark.parametrize("kind", ["user", "group"])
+async def test_fetch_qq_avatar_uses_kind_specific_endpoint(monkeypatch, kind):
+    event = SimpleNamespace(get_platform_name=lambda: "aiocqhttp")
+    download = AsyncMock(return_value=(b"photo", "image/jpeg"))
+    monkeypatch.setattr(av, "download_image", download)
+
+    assert await fetch_avatar(event, kind, "12345") == (b"photo", "image/jpeg")
+    download.assert_awaited_once_with(
+        "https://p.qlogo.cn/gh/12345/12345/640"
+        if kind == "group"
+        else "https://q1.qlogo.cn/g?b=qq&nk=12345&s=640"
+    )
+
+
 async def test_fetch_avatar_telegram_bot_explicitly_unsupported():
     event = SimpleNamespace(get_platform_name=lambda: "telegram", client=_tg_client())
     # Bot API 无法获取 Bot 自身头像 — 必须明确报错而非伪造 URL
@@ -380,10 +468,60 @@ async def test_fetch_avatar_telegram_bot_explicitly_unsupported():
         await fetch_avatar(event, "bot", "999")
 
 
-async def test_fetch_avatar_unsupported_platform():
+async def test_group_avatar_tool_saves_injects_and_queues_image(monkeypatch):
+    components = pytest.importorskip("astrbot.api.message_components")
+    from astrbot_plugin_chat_engine.main import (
+        ChatEnginePlugin,
+        _tool_call_ctx,
+        _ToolCallContext,
+    )
+
+    image = _tiny_png()
+    data_url = f"data:image/png;base64,{base64.b64encode(image).decode()}"
+    image_ref = {"type": "image_ref", "image_id": 2}
+    download = AsyncMock(return_value=(image, "image/png"))
+    monkeypatch.setattr(av, "download_image", download)
+    image_store = SimpleNamespace(
+        store_image=AsyncMock(return_value=image_ref),
+        resolve_image_ref=AsyncMock(
+            return_value={"type": "image_url", "image_url": {"url": data_url}}
+        ),
+    )
+    plugin = ChatEnginePlugin.__new__(ChatEnginePlugin)
+    plugin.context_mgr = SimpleNamespace(
+        image_store=image_store, build_session_key=lambda event: "current-group"
+    )
+    plugin._avatar_cache = AvatarCache()
+    plugin._avatar_cache.put(("qq", "user", "12345"), {"image_id": 1})
+    plugin._last_ref_images = {}
+    event = SimpleNamespace(
+        get_group_id=lambda: "12345",
+        get_platform_id=lambda: "qq",
+        get_platform_name=lambda: "aiocqhttp",
+        is_admin=lambda: True,
+    )
+    ctx = _ToolCallContext()
+    token = _tool_call_ctx.set(ctx)
+    try:
+        result = await plugin.tool_get_avatar(event, target="group", send_to_chat=True)
+    finally:
+        _tool_call_ctx.reset(token)
+
+    download.assert_awaited_once_with("https://p.qlogo.cn/gh/12345/12345/640")
+    image_store.resolve_image_ref.assert_not_awaited()
+    image_store.store_image.assert_awaited_once_with(data_url)
+    assert plugin._last_ref_images == {"current-group": [image_ref]}
+    assert plugin._avatar_cache.get(("qq", "group", "12345")) == image_ref
+    assert "the current group chat" in result
+    assert ctx.tool_images == [{"type": "image_url", "image_url": {"url": data_url}}]
+    assert ctx.pending_sends == [("chain", [components.Image.fromBytes(image)])]
+
+
+@pytest.mark.parametrize("kind", ["user", "group"])
+async def test_fetch_avatar_unsupported_platform(kind):
     event = SimpleNamespace(get_platform_name=lambda: "wechat_official")
     with pytest.raises(AvatarError, match="not supported on platform"):
-        await fetch_avatar(event, "user", "111")
+        await fetch_avatar(event, kind, "111")
 
 
 async def test_fetch_avatar_aiocqhttp_routes_to_qq_service(monkeypatch):

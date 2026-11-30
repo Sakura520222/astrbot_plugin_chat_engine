@@ -65,7 +65,9 @@ class MemoryManager:
 
     # System Prompt 注入
 
-    async def get_memory_prompt(self, session_key: str, query: str) -> str:
+    async def get_memory_prompt(
+        self, session_key: str, query: str, *, hits: list[dict] | None = None
+    ) -> str:
         """获取格式化的记忆文本用于注入 system prompt。
 
         Returns:
@@ -80,6 +82,11 @@ class MemoryManager:
             for m in short_memories:
                 lines.append(f"- [id:{m['id']}] {m['content']}")
             sections.append("### Short-Term Memory\n" + "\n".join(lines))
+            if hits is not None:
+                hits.extend(
+                    {"id": m["id"], "kind": "short", "reason": "recent"}
+                    for m in short_memories
+                )
             logger.debug(f"[Memory] 注入 {len(short_memories)} 条短期记忆")
 
         # 长期记忆 — 置顶记忆（始终注入）+ 语义检索
@@ -98,6 +105,11 @@ class MemoryManager:
                         "### Pinned Long-Term Memory (Always Active)\n"
                         + "\n".join(lines)
                     )
+                    if hits is not None:
+                        hits.extend(
+                            {"id": m["id"], "kind": "long", "reason": "pinned"}
+                            for m in pinned
+                        )
                     logger.info(f"[Memory] 注入 {len(pinned)} 条置顶长期记忆")
             except Exception as e:
                 logger.warning(f"[Memory] 获取置顶长期记忆失败: {e}")
@@ -125,6 +137,15 @@ class MemoryManager:
                             sections.append(
                                 "### Relevant Long-Term Memory\n" + "\n".join(lines)
                             )
+                            if hits is not None:
+                                hits.extend(
+                                    {
+                                        "id": m["id"],
+                                        "kind": "long",
+                                        "reason": "retrieved",
+                                    }
+                                    for m in filtered
+                                )
                             logger.info(
                                 f"[Memory] 检索到 {len(filtered)} 条相关长期记忆"
                             )
@@ -210,7 +231,7 @@ class MemoryManager:
         return lock
 
     async def on_turn_complete(
-        self, session_key: str, provider, persona_mgr, context_mgr
+        self, session_key: str, provider, persona_mgr, context_mgr, *, umo: str = ""
     ) -> None:
         """轮数 +1，检查是否需要触发自动总结。"""
         if not self._cfg_bool("enable_auto_summary", True):
@@ -231,22 +252,24 @@ class MemoryManager:
                 f"触发自动总结 (turn={turn})"
             )
             asyncio.create_task(
-                self._run_summary(session_key, provider, persona_mgr, context_mgr)
+                self._run_summary(
+                    session_key, provider, persona_mgr, context_mgr, umo=umo
+                )
             )
 
     async def on_context_compressed(
-        self, session_key: str, provider, persona_mgr, context_mgr
+        self, session_key: str, provider, persona_mgr, context_mgr, *, umo: str = ""
     ) -> None:
         """上下文压缩触发时执行总结。"""
         if not self._cfg_bool("enable_auto_summary", True):
             return
         logger.info("[Memory] 上下文压缩触发，执行记忆总结")
         asyncio.create_task(
-            self._run_summary(session_key, provider, persona_mgr, context_mgr)
+            self._run_summary(session_key, provider, persona_mgr, context_mgr, umo=umo)
         )
 
     async def _run_summary(
-        self, session_key: str, provider, persona_mgr, context_mgr
+        self, session_key: str, provider, persona_mgr, context_mgr, *, umo: str = ""
     ) -> None:
         """执行一次自动总结。
 
@@ -281,7 +304,9 @@ class MemoryManager:
                 persona_prompt = ""
                 if persona_mgr:
                     try:
-                        persona_prompt = await persona_mgr.get_system_prompt()
+                        persona_prompt = await persona_mgr.get_system_prompt(
+                            umo, include_rules=False
+                        )
                     except Exception:
                         pass
 
