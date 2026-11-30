@@ -1,5 +1,6 @@
 """Session/Context CRUD operations"""
 
+import asyncio
 import json
 
 from sqlalchemy import delete, func, select
@@ -18,13 +19,12 @@ class SessionRepository:
     async def get_context(self, session_key: str) -> list[dict]:
         """加载指定会话的上下文消息列表"""
         async with self._factory() as session:
-            result = await session.execute(
-                select(ChatSession).where(ChatSession.session_key == session_key)
+            snapshot = await session.scalar(
+                select(ChatSession.messages_json).where(
+                    ChatSession.session_key == session_key
+                )
             )
-            row = result.scalar_one_or_none()
-            if row is None:
-                return []
-            return json.loads(row.messages_json)
+        return [] if snapshot is None else await asyncio.to_thread(json.loads, snapshot)
 
     async def save_context(self, session_key: str, messages: list[dict]) -> None:
         """保存/替换整个上下文消息列表"""
@@ -62,9 +62,11 @@ class SessionRepository:
         """读取会话累计 token 用量。行不存在返回 (0, 0)。"""
         async with self._factory() as session:
             result = await session.execute(
-                select(ChatSession).where(ChatSession.session_key == session_key)
+                select(ChatSession.prompt_tokens, ChatSession.completion_tokens).where(
+                    ChatSession.session_key == session_key
+                )
             )
-            row = result.scalar_one_or_none()
+            row = result.one_or_none()
             if row is None:
                 return (0, 0)
             return (row.prompt_tokens or 0, row.completion_tokens or 0)

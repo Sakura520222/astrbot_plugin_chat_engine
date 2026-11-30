@@ -3,3 +3,5 @@ aiosqlite>=0.19
 aiohttp>=3.9
 pymysql>=1.1
 emoji>=2.1
+aiofiles>=24.1
+pillow>=11.2.1

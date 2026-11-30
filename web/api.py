@@ -5,6 +5,7 @@ handler 通过 register_web_api 注册,请求经 Dashboard 同源转发,
 响应用 dict / error_response。
 """
 
+import asyncio
 import json
 import re
 import traceback
@@ -18,6 +19,7 @@ from astrbot.api.web import error_response, request
 from ..proactive.reminders import REMINDER_STATUS
 from ..utils import SHANGHAI_TZ, shanghai_now_iso
 from ..utils.config import cfg_bool
+from .history import HistoryError, history_image_part, history_image_url, history_page
 
 
 class ChatWebAPI:
@@ -107,6 +109,7 @@ class ChatWebAPI:
 
     def __init__(self, plugin):
         self.plugin = plugin
+        self._history_image_slots = asyncio.Semaphore(2)
 
     def _get_memory_mgr(self):
         """获取记忆管理器，未初始化时返回 None"""
@@ -303,18 +306,60 @@ class ChatWebAPI:
         }
 
     async def get_session(self, key):
-        messages = await self.plugin.context_mgr.load_context(key)
-        (
-            prompt_tokens,
-            completion_tokens,
-        ) = await self.plugin.context_mgr.repo.get_token_usage(key)
+        repo = self.plugin.context_mgr.repo
+        try:
+            messages = await repo.get_context(key)
+            page = await asyncio.to_thread(
+                history_page, messages, request.query.get("before", "")
+            )
+            del messages
+        except HistoryError as exc:
+            return error_response(str(exc), status_code=exc.status_code)
+        except json.JSONDecodeError:
+            return error_response("消息记录无法读取。", status_code=500)
+        prompt_tokens, completion_tokens = await repo.get_token_usage(key)
         return {
+            **page,
             "session_key": key,
-            "messages": messages,
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "total_tokens": prompt_tokens + completion_tokens,
         }
+
+    async def get_history_image(self):
+        key = request.query.get("key", "")
+        archive_id = request.query.get("archive", "")
+        index = request.query.get("index", -1, type=int)
+        part = request.query.get("part", -1, type=int)
+        stamp = request.query.get("stamp", "")
+        size = request.query.get("size", "thumbnail")
+        if not (0 < len(key) <= 512 and index >= 0 and part >= 0) or size not in (
+            "thumbnail",
+            "original",
+        ):
+            return error_response("图片参数无效。", status_code=400)
+        try:
+            async with self._history_image_slots:
+                if archive_id:
+                    archive = await self._get_history_archive(key, archive_id)
+                    messages = await asyncio.to_thread(
+                        json.loads, archive.messages_json
+                    )
+                else:
+                    messages = await self.plugin.context_mgr.repo.get_context(key)
+                image = await asyncio.to_thread(
+                    history_image_part, messages, index, part, stamp
+                )
+                del messages
+                return {
+                    "url": await history_image_url(
+                        image, self.plugin.db.image_repo, size == "thumbnail"
+                    )
+                }
+        except HistoryError as exc:
+            return error_response(str(exc), status_code=exc.status_code)
+        except (json.JSONDecodeError, TypeError):
+            return error_response("消息记录无法读取。", status_code=500)
 
     async def clear_session(self, key):
         """清空指定会话的上下文并归零 Token 计数（保留会话行，对应 /clear）。"""
@@ -574,34 +619,42 @@ class ChatWebAPI:
             ]
         }
 
-    async def get_archive(self, key, id):
-        """查看归档会话的完整上下文"""
-        try:
-            archive_id = int(id)
-        except (ValueError, TypeError):
-            return error_response("无效的归档 ID", status_code=400)
-        archive = await self.plugin.db.archived_session_repo.get_by_id(archive_id)
+    async def _get_history_archive(self, key, id):
+        if not re.fullmatch(r"[0-9]{1,10}", id) or not 0 < int(id) <= 2147483647:
+            raise HistoryError("无效的归档 ID")
+        archive = await self.plugin.db.archived_session_repo.get_by_id(int(id))
         if not archive:
-            return error_response("归档不存在", status_code=404)
+            raise HistoryError("归档不存在", 404)
         if archive.session_key != key:
-            return error_response("归档不属于此会话", status_code=403)
+            raise HistoryError("归档不属于此会话", 403)
+        return archive
 
+    async def get_archive(self, key, id):
+        """Browse an archive without expanding its images.
+
+        Args:
+            key: Session key owning the archive.
+            id: Archive identifier from the route.
+
+        Returns:
+            Archive metadata and a page of messages, or an error response.
+        """
         try:
-            messages = json.loads(archive.messages_json)
+            archive = await self._get_history_archive(key, id)
+            messages = await asyncio.to_thread(json.loads, archive.messages_json)
+            page = await asyncio.to_thread(
+                history_page, messages, request.query.get("before", "")
+            )
+        except HistoryError as exc:
+            return error_response(str(exc), status_code=exc.status_code)
         except (json.JSONDecodeError, TypeError):
             return error_response("归档消息数据损坏，无法解析", status_code=500)
-        # 解析 image_ref 为 data URL 以便前端显示
-        if self.plugin.context_mgr.image_store:
-            messages = await self.plugin.context_mgr._resolve_images_for_messages(
-                messages
-            )
 
         return {
+            **page,
             "id": archive.id,
             "session_key": archive.session_key,
             "title": archive.title or "未命名",
-            "message_count": archive.message_count,
-            "messages": messages,
             "created_at": archive.created_at.isoformat()
             if archive.created_at
             else None,
@@ -1020,6 +1073,7 @@ def register_web_api_routes(plugin) -> None:
         ("/api/sessions/<path:key>/delete", api.delete_session, ["POST"]),
         ("/api/sessions/<path:key>", api.get_session, ["GET"]),
         ("/api/sessions", api.list_sessions, ["GET"]),
+        ("/api/history-image", api.get_history_image, ["GET"]),
         # --- 配置 ---
         ("/api/config", api.get_config, ["GET"]),
         ("/api/config/update", api.update_config, ["POST"]),

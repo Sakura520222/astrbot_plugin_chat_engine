@@ -316,3 +316,72 @@ async def test_registered_keyed_cancel_route_passes_decoded_key_and_id(
     assert result == {"ok": True}
     rows = await database.utility_repo.list_reminders(SESSION_KEY, umo=UMO)
     assert [(row.id, row.status) for row in rows] == [(reminder_id, "cancelled")]
+
+
+async def test_registered_history_routes_page_and_scope_images(database, monkeypatch):
+    context = _WebContext()
+    plugin = SimpleNamespace(
+        name="astrbot_plugin_chat_engine",
+        context=context,
+        db=database,
+        context_mgr=SimpleNamespace(repo=database.session_repo),
+    )
+    register_web_api_routes(plugin)
+    base = f"/{plugin.name}/api"
+    keyed = f"{base}/keyed/sessions/<encoded_key>"
+    encoded = SESSION_KEY.encode("utf-8").hex()
+    repo = database.session_repo
+    messages = [{"role": "user", "content": str(i)} for i in range(1417)]
+    url = "https://example.invalid/history.png"
+    messages[-1]["content"] = [{"type": "image_url", "image_url": {"url": url}}]
+    await repo.save_context(SESSION_KEY, messages)
+    await repo.set_token_usage(SESSION_KEY, 15, 20)
+    archive = await database.archived_session_repo.archive(
+        SESSION_KEY, "History", messages
+    )
+
+    def query(**params):
+        values = PluginMultiDict([(key, str(value)) for key, value in params.items()])
+        monkeypatch.setattr(web_api_module, "request", SimpleNamespace(query=values))
+
+    query()
+    live = await context.routes[keyed](encoded)
+    archive_route = context.routes[f"{keyed}/archives/<id>"]
+    saved = await archive_route(encoded, id=str(archive.id))
+    assert live["total_tokens"] == 35
+    assert saved["title"] == "History"
+    assert live["message_count"] == saved["message_count"] == 1417
+    assert len(live["messages"]) == len(saved["messages"]) == 40
+    assert live["start_index"] == saved["start_index"] == 1377
+    assert url not in json.dumps(live)
+    assert url not in json.dumps(saved)
+
+    query(before=live["next_before"])
+    earlier_live = await context.routes[keyed](encoded)
+    earlier_saved = await archive_route(encoded, id=str(archive.id))
+    assert earlier_live["messages"] == earlier_saved["messages"] == messages[1337:1377]
+
+    image_route = context.routes[f"{base}/history-image"]
+    part = saved["messages"][-1]["content"][0]
+    locator = {field: part[field] for field in ("index", "part", "stamp")}
+    query(key=SESSION_KEY, size="original", **locator)
+    assert await image_route() == {"url": url}
+    query(key=SESSION_KEY, archive=archive.id, size="original", **locator)
+    assert await image_route() == {"url": url}
+    query(key=OTHER_SESSION_KEY, archive=archive.id, size="original", **locator)
+    assert (await image_route()).status_code == 403
+    assert (
+        await archive_route(OTHER_SESSION_KEY.encode("utf-8").hex(), id=str(archive.id))
+    ).status_code == 403
+
+    await repo.save_context(SESSION_KEY, messages[:-1])
+    query(key=SESSION_KEY, size="original", **locator)
+    assert (await image_route()).status_code == 404
+    await repo.save_context(
+        SESSION_KEY,
+        [
+            *messages[:-1],
+            {"role": "assistant", "content": [{"type": "image_ref", "image_id": 2}]},
+        ],
+    )
+    assert (await image_route()).status_code == 409

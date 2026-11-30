@@ -25,6 +25,7 @@ function createSessionWorkspace(openSettings) {
     ];
     let page = 1, pages = 1, rows = [], listRequest = 0, timer, started = false;
     let selected = null, section = 'context', sectionRequest = 0, archiveId = null, sectionData;
+    let disposeTimeline;
     const isPrivate = key => key.includes(':private:');
     const kindLabel = key => isPrivate(key) ? '私聊' : '群聊';
 
@@ -142,6 +143,8 @@ function createSessionWorkspace(openSettings) {
 
     async function showSection(next = section, id = null, memoryId = '') {
         if (!selected) return;
+        disposeTimeline?.();
+        disposeTimeline = undefined;
         const request = ++sectionRequest;
         section = next;
         archiveId = id;
@@ -182,7 +185,7 @@ function createSessionWorkspace(openSettings) {
         if (section === 'context') {
             body.innerHTML = `<div class="row-between"><h3>已保存的消息</h3>${selected.message_count == null ? '' : btn('session-clear', '清空上下文', { kind: 'danger' })}</div>
                 ${facts([['输入 Token', number(data.prompt_tokens)], ['输出 Token', number(data.completion_tokens)], ['累计 Token', number(data.total_tokens)]])}`;
-            renderTimeline(data.messages || []);
+            renderTimeline(data, sessionPath('sessions', selected.session_key));
         } else if (section === 'preview') {
             const filter = data.filter_summary;
             body.innerHTML = `<h3>模型输入预览</h3><p class="muted">这是按${data.umo ? '所选会话规则' : '默认模型和人格'}生成的预览。实际回复请看「回复诊断」。</p>${data.origins?.length > 1 ? originControl(data) : ''}
@@ -190,11 +193,11 @@ function createSessionWorkspace(openSettings) {
                 ${filter ? `<p class="muted">过滤结果：图片 ${number(filter.fixed_image_blocks)}、音频 ${number(filter.fixed_audio_blocks)}，修正工具消息 ${number(filter.fixed_tool_messages)}、移除调用 ${number(filter.removed_tool_calls)}。</p>` : ''}
                 <details class="disclosure"><summary>系统提示词 · ${number(data.system_prompt_length)} 字</summary><pre>${e(data.system_prompt || '无')}</pre></details>
                 <details class="disclosure"><summary>启用的工具 · ${number(data.tool_count)}</summary><p class="mono">${e((data.tools || []).join(' · ') || '无')}</p></details>`;
-            renderTimeline(data.contexts || [], true);
+            renderTimeline({ messages: data.contexts || [] });
         } else if (section === 'archives') {
             if (archiveId != null) {
                 body.innerHTML = `<div class="actions">${btn('archive-back', '返回归档列表', { kind: 'quiet' })}${btn('archive-restore', '恢复并继续', { id: data.id, kind: 'primary' })}</div><h3 class="archive-title" tabindex="-1">${e(data.title || '归档详情')}</h3>`;
-                renderTimeline(data.messages || []);
+                renderTimeline(data, `${sessionPath('sessions', selected.session_key)}/archives/${data.id}`);
                 body.querySelector('.archive-title').focus();
             } else {
                 body.innerHTML = `<h3>归档</h3><p class="muted">在聊天中发送 <code>/new</code> 可归档当前上下文。复制后，恢复副本即可接着聊，原归档不变。</p><div class="record-list">${(data.archives || []).map(a => `<article class="record-row">
@@ -272,40 +275,155 @@ function createSessionWorkspace(openSettings) {
                 ${row.status === 'pending' ? btn('reminder-cancel', '取消提醒', { id: row.id }) : ''}</article>`).join('') || empty('当前会话没有提醒')}</div>` : ''}</section>`;
     }
 
-    function renderTimeline(messages, preview = false) {
+    function bindHistoryImages(container) {
+        const scope = { key: selected.session_key, ...(archiveId == null ? {} : { archive: String(archiveId) }) };
+        const requestImage = (details, size) => get('/api/history-image', {
+            ...scope, index: Number(details.dataset.index), part: Number(details.dataset.part), stamp: details.dataset.stamp, size,
+        });
+        const dataImage = /^data:image\/(?:png|jpeg|gif|webp|bmp);base64,/i;
+        const queued = [];
+        let running = 0, disposed = false;
+        function pump() {
+            while (!disposed && running < 2 && queued.length) {
+                const img = queued.shift();
+                const caption = img.previousElementSibling;
+                running++;
+                requestImage(img.closest('details'), 'thumbnail').then(({ url }) => {
+                    if (disposed) return;
+                    if (!dataImage.test(url || '')) throw new Error('Invalid thumbnail');
+                    img.src = url;
+                    img.hidden = false;
+                    caption.textContent = '查看原图';
+                }).catch(() => {
+                    if (!disposed) caption.textContent = '无法显示缩略图，点此查看原图';
+                }).finally(() => { running--; pump(); });
+            }
+        }
+        const observer = typeof IntersectionObserver === 'function' ? new IntersectionObserver(entries => {
+            for (const { isIntersecting, target } of entries) {
+                if (!isIntersecting) continue;
+                observer.unobserve(target);
+                queued.push(target.querySelector('.history-thumb'));
+            }
+            pump();
+        }, { rootMargin: '120px' }) : null;
+        for (const details of container.querySelectorAll('.history-image')) {
+            const thumb = details.querySelector('.history-thumb');
+            if (thumb) {
+                if (observer) observer.observe(details.querySelector('summary'));
+                else queued.push(thumb);
+            }
+            const status = details.querySelector('.history-media-status');
+            const image = details.querySelector('.history-original');
+            let busy = false;
+            image.addEventListener('error', () => {
+                image.hidden = true;
+                image.removeAttribute('src');
+                if (details.open) status.textContent = '原图加载失败。收起后可重试。';
+            });
+            details.addEventListener('toggle', async () => {
+                if (disposed) return;
+                if (!details.open) {
+                    image.hidden = true;
+                    image.removeAttribute('src');
+                    status.textContent = '';
+                    return;
+                }
+                if (busy) { status.textContent = '正在加载原图…'; return; }
+                if (image.hasAttribute('src')) return;
+                status.textContent = '正在加载原图…';
+                busy = true;
+                try {
+                    const { url } = await requestImage(details, 'original');
+                    if (disposed || !details.open) return;
+                    if (!(thumb ? dataImage : /^https?:\/\//i).test(url || '')) throw new Error('原图地址无效。');
+                    image.src = url;
+                    image.hidden = false;
+                    status.textContent = '';
+                } catch (error) {
+                    if (!disposed && details.open) status.textContent = error.message || '原图加载失败。收起后可重试。';
+                } finally {
+                    busy = false;
+                }
+            });
+        }
+        pump();
+        return () => { disposed = true; observer?.disconnect(); queued.length = 0; };
+    }
+
+    function renderTimeline(initialPage, historyPath) {
+        const { messages = [], message_count: total } = initialPage;
         if (!messages.length) { body.insertAdjacentHTML('beforeend', empty('没有消息记录')); return; }
-        body.insertAdjacentHTML('beforeend', `<div class="timeline-tools"><label class="field"><span>消息角色</span><select id="message-role"><option value="">全部角色</option>${[...roleLabels].map(([role, label]) => `<option value="${role}">${label}</option>`).join('')}</select></label><span id="message-count" class="muted" role="status"></span></div><div id="message-results"></div>`);
-        let shown = 40;
+        body.insertAdjacentHTML('beforeend', `<div class="timeline-tools"><label class="field"><span>${historyPath ? '本页消息角色' : '消息角色'}</span><select id="message-role"><option value="">全部角色</option>${[...roleLabels].map(([role, label]) => `<option value="${role}">${label}</option>`).join('')}</select></label><span id="message-count" class="muted" role="status"></span></div><div id="history-nav" class="actions" ${historyPath ? 'aria-label="历史消息翻页" role="group"' : 'hidden'}></div><p id="history-error" class="muted" role="alert" hidden></p><div id="message-results"></div>`);
+        let shown = 40, history = historyPath ? initialPage : null, clearImages, pageBusy = false;
+        const visited = [''];
         const role = $('message-role');
         const results = $('message-results');
+        const nav = $('history-nav');
+        const error = $('history-error');
+        disposeTimeline = () => clearImages?.();
+
+        async function go(before, older) {
+            if (pageBusy || !nav.isConnected) return;
+            pageBusy = true;
+            error.hidden = true;
+            renderNav();
+            try {
+                // Returning to the first page must not skip rows added since it was opened.
+                const next = before ? await get(historyPath, { before }) : initialPage;
+                if (!nav.isConnected) return;
+                if (older) visited.push(before);
+                else visited.pop();
+                history = next;
+            } catch {
+                if (!nav.isConnected) return;
+                error.textContent = '加载这页失败。可以重试；如果记录已变化，请刷新详情。';
+                error.hidden = false;
+            } finally {
+                pageBusy = false;
+            }
+            if (error.hidden) render();
+            else renderNav();
+            (nav.querySelector(`[data-action=${older ? 'older-page' : 'newer-page'}]:not(:disabled)`) ||
+                nav.querySelector('button:not(:disabled)') || role).focus();
+        }
+
+        function renderNav() {
+            if (!history) return;
+            nav.setAttribute('aria-busy', String(pageBusy));
+            nav.hidden = !initialPage.next_before;
+            nav.innerHTML = btn('older-page', '更早一页', { disabled: pageBusy || !history.next_before }) +
+                btn('newer-page', '较新一页', { disabled: pageBusy || visited.length < 2 });
+            nav.querySelector('[data-action=older-page]').addEventListener('click', () => go(history.next_before, true));
+            nav.querySelector('[data-action=newer-page]').addEventListener('click', () => go(visited.at(-2), false));
+        }
+
         function render() {
-            const filtered = messages.map((msg, index) => [msg, index + 1]).filter(([msg]) => !role.value || msg.role === role.value);
-            $('message-count').textContent = `显示 ${number(Math.min(filtered.length, shown))} / ${number(filtered.length)} 条`;
-            results.innerHTML = (filtered.length > shown ? btn('older', '显示更早的消息') : '') + (filtered.length ? `<ol class="timeline">${filtered.slice(-shown).map(([msg, i]) => {
+            clearImages?.();
+            const rows = history?.messages || messages;
+            const start = history?.start_index || 0;
+            const filtered = rows.map((msg, index) => [msg, start + index + 1]).filter(([msg]) => !role.value || msg.role === role.value);
+            const count = history ? total : filtered.length;
+            $('message-count').textContent = history ? `第 ${number(start + 1)} 至 ${number(start + rows.length)} 条，共 ${number(count)} 条${role.value ? `（本页匹配 ${number(filtered.length)} 条）` : ''}` : `显示 ${number(Math.min(count, shown))} / ${number(count)} 条`;
+            renderNav();
+            results.innerHTML = (!history && filtered.length > shown ? btn('older', '显示更早的消息') : '') + (filtered.length ? `<ol class="timeline">${filtered.slice(-shown).map(([msg, i]) => {
                 const label = roleLabels.get(msg.role) || msg.role || '未知';
                 const content = typeof msg.content === 'string' ? e(msg.content) : (Array.isArray(msg.content) ? msg.content.map(part => {
                     if (part.type === 'text') return e(part.text);
-                    if (part.type === 'image_url') {
-                        const url = part.image_url?.url;
-                        if (!preview && /^data:image\/(?:png|jpeg|gif|webp|bmp);base64,/i.test(url || '')) return `<img loading="lazy" src="${e(url)}" alt="消息图片">`;
-                        if (!preview && /^https?:\/\//i.test(url || '')) return `<details class="remote-image"><summary>加载外链图片</summary><img data-src="${e(url)}" referrerpolicy="no-referrer" alt="消息图片"></details>`;
-                        return '[图片]';
-                    }
+                    if (part.type === 'history_image' && history) return `<details class="history-image" name="history-image" data-index="${e(part.index)}" data-part="${e(part.part)}" data-stamp="${e(part.stamp)}"><summary>${part.remote ? '<span>加载外链原图</span>' : '<span>查看原图</span><img class="history-thumb" alt="缩略图" hidden>'}</summary><p class="history-media-status muted" role="status"></p><img class="history-original" alt="消息原图" referrerpolicy="no-referrer" hidden></details>`;
+                    if (part.type === 'image_url' || part.type === 'image_ref') return '[图片]';
                     return `[${e(part.type || '附件')}]`;
                 }).join('\n') : '');
                 const tools = Array.isArray(msg.tool_calls) ? msg.tool_calls.map(call => call?.function?.name).filter(Boolean).join(' · ') : '';
                 return `<li><div class="message-index">${number(i)}</div><div class="message-main"><h4><span class="role-label" data-role="${e(msg.role)}">${e(label)}</span>${msg.name ? `<code>${e(msg.name)}</code>` : ''}</h4>
                     <div class="message-text">${content || '<span class="muted">无文本内容</span>'}</div>${tools ? `<p class="muted">调用：${e(tools)}</p>` : ''}</div></li>`;
-            }).join('')}</ol>` : empty('没有这个角色的消息'));
+            }).join('')}</ol>` : empty('本页没有这个角色的消息'));
             results.querySelector('[data-action=older]')?.addEventListener('click', () => {
                 shown += 40;
                 render();
                 (results.querySelector('[data-action=older]') || role).focus();
             });
-            for (const picture of results.querySelectorAll('.remote-image')) picture.addEventListener('toggle', () => {
-                const image = picture.querySelector('img');
-                if (picture.open && !image.hasAttribute('src')) image.src = image.dataset.src;
-            });
+            if (history) clearImages = bindHistoryImages(results);
         }
         role.addEventListener('change', () => { shown = 40; render(); });
         render();
@@ -416,6 +534,9 @@ function createSessionWorkspace(openSettings) {
                     backToFinder();
                     selected = null;
                     ++sectionRequest;
+                    disposeTimeline?.();
+                    disposeTimeline = undefined;
+                    body.replaceChildren();
                     $('session-record').hidden = true;
                     $('session-welcome').hidden = false;
                 } else if (record === selected && section === thenSection) {
