@@ -74,5 +74,5 @@ const CONFIG_FIELDS = [
     { key: 'image_gen_quota_dimension', group: 'image', label: '普通用户配额维度', type: 'select', options: ['user', 'session'], hint: 'user：每个用户使用各自的配额。session：同一会话共享配额。仅在允许普通用户使用时生效。' },
     { key: 'image_gen_daily_quota', group: 'image', label: '普通用户每日配额', type: 'number', hint: '画图和改图共用这份额度。仅在允许普通用户使用时生效，管理员不限次数。' },
     { key: 'db_type', group: 'database', label: '数据库类型', type: 'select', options: ['sqlite', 'mysql'], restart: true, hint: 'sqlite：本地数据库文件。mysql：MySQL 服务器。' },
-    { key: 'mysql_url', group: 'database', label: 'MySQL 连接 URL', type: 'text', restart: true, hint: '格式：mysql+aiomysql://user:password@host:port/dbname。' },
+    { key: 'mysql_url', group: 'database', label: 'MySQL 连接 URL', type: 'text', sensitive: true, restart: true, hint: '格式：mysql+aiomysql://user:password@host:port/dbname。' },
 ];

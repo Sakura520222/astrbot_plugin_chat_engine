@@ -260,11 +260,9 @@ function createManagement() {
                 let after = display(body[key]);
                 if (field.sensitive) {
                     const configured = config[`${key}_set`];
+                    const valueLabel = key === 'mysql_url' ? '地址' : '密钥';
                     before = configured ? '已设置' : '未设置';
-                    after = configured ? '更换密钥' : '设置密钥';
-                } else if (key === 'mysql_url') {
-                    before = initial[key] ? '已填写（已隐藏）' : '空';
-                    after = body[key] ? '更新地址（已隐藏）' : '清空地址';
+                    after = `${configured ? '更换' : '设置'}${valueLabel}`;
                 }
                 return `<li><h3>${e(label)}${field.restart ? ' <span class="tag">需重启</span>' : ''}</h3>
                     <dl><div><dt>当前值</dt><dd>${e(before)}</dd></div><div><dt>保存后</dt><dd>${e(after)}</dd></div></dl></li>`;

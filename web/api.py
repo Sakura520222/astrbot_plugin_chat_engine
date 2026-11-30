@@ -105,7 +105,7 @@ class ChatWebAPI:
     ]
 
     # 敏感凭证：GET 不回显真实值（仅返回是否已设置），PUT 空值表示不修改
-    _SENSITIVE_KEYS = frozenset({"image_gen_api_key"})
+    _SENSITIVE_KEYS = frozenset({"image_gen_api_key", "mysql_url"})
 
     def __init__(self, plugin):
         self.plugin = plugin

@@ -1,6 +1,11 @@
 """Session finder queries against an isolated SQLite database."""
 
+import json
+from threading import get_ident
+from types import SimpleNamespace
+
 import pytest_asyncio
+from astrbot_plugin_chat_engine.db import session_repo
 from astrbot_plugin_chat_engine.db.models import chat_engine_metadata
 from astrbot_plugin_chat_engine.db.session_repo import SessionRepository
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -45,3 +50,16 @@ async def test_private_search_preserves_literal_characters(repo):
     assert found[0]["session_key"] == "test:group:alpha_100%"
     assert await repo.list_sessions(query="_%#missing") == ([], 0)
     assert (await repo.list_sessions())[1] == 4
+
+
+async def test_session_list_decodes_histories_off_the_event_loop(repo, monkeypatch):
+    event_loop_thread = get_ident()
+
+    def loads(snapshot):
+        assert get_ident() != event_loop_thread
+        return json.loads(snapshot)
+
+    monkeypatch.setattr(session_repo, "json", SimpleNamespace(loads=loads))
+    summaries, total = await repo.list_sessions()
+    assert total == len(summaries) == 4
+    assert all(row["message_count"] == 1 for row in summaries)

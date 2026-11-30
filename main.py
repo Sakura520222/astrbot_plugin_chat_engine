@@ -1381,8 +1381,12 @@ class ChatEnginePlugin(Star):
                     system_prompt = context_prefix + "\n\n" + system_prompt
                 system_prompt += (
                     "\n\nChat Engine creates reminders only from explicit chat commands. "
-                    "If the current user asks for a reminder, show `/ce_remind <minutes> <text>` "
-                    "(1–1440 minutes). Do not schedule it yourself or claim it was created."
+                    "If the current user asks for a reminder, explain that "
+                    "`/ce_remind <minutes> <text>` (1–1440 minutes) works in private chats. "
+                    "In group chats, only users AstrBot recognizes as admins can run it, "
+                    "by @mentioning the bot or using its wake prefix. Tell other group members "
+                    "to ask an admin or use a private chat. Do not schedule it yourself "
+                    "or claim it was created."
                 )
 
                 # 注入记忆

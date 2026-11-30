@@ -163,25 +163,33 @@ class SessionRepository:
             total = count_result.scalar_one()
             offset = (page - 1) * page_size
             result = await session.execute(
-                select(ChatSession)
+                select(
+                    ChatSession.session_key,
+                    ChatSession.messages_json,
+                    ChatSession.prompt_tokens,
+                    ChatSession.completion_tokens,
+                    ChatSession.updated_at,
+                    ChatSession.created_at,
+                )
                 .where(*conditions)
                 .order_by(ChatSession.updated_at.desc(), ChatSession.session_key)
                 .offset(offset)
                 .limit(page_size)
             )
-            rows = result.scalars().all()
+            rows = result.all()
 
+        def build_summaries() -> list[dict]:
             sessions = []
             for row in rows:
-                messages = json.loads(row.messages_json)
+                prompt_tokens = row.prompt_tokens or 0
+                completion_tokens = row.completion_tokens or 0
                 sessions.append(
                     {
                         "session_key": row.session_key,
-                        "message_count": len(messages),
-                        "prompt_tokens": row.prompt_tokens or 0,
-                        "completion_tokens": row.completion_tokens or 0,
-                        "total_tokens": (row.prompt_tokens or 0)
-                        + (row.completion_tokens or 0),
+                        "message_count": len(json.loads(row.messages_json)),
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": completion_tokens,
+                        "total_tokens": prompt_tokens + completion_tokens,
                         "updated_at": row.updated_at.isoformat()
                         if row.updated_at
                         else None,
@@ -190,8 +198,9 @@ class SessionRepository:
                         else None,
                     }
                 )
+            return sessions
 
-            return sessions, total
+        return await asyncio.to_thread(build_summaries), total
 
     async def get_session_count(self) -> int:
         """获取会话总数"""

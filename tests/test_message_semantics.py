@@ -859,6 +859,9 @@ async def test_provider_request_carries_semantics_and_fallback_consistency():
         prompt = prov.calls[0]["system_prompt"]
         assert "群聊消息头说明" in prompt
         assert "/ce_remind <minutes> <text>" in prompt
+        assert "only users AstrBot recognizes as admins can run it" in prompt
+        assert "@mentioning the bot or using its wake prefix" in prompt
+        assert "to ask an admin or use a private chat" in prompt
         assert "Do not schedule it yourself" in prompt
         assert "schedule_reply" not in prompt
 

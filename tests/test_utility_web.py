@@ -20,6 +20,7 @@ from astrbot_plugin_chat_engine.web.api import (
     register_web_api_routes,
 )
 
+from astrbot.api import AstrBotConfig
 from astrbot.api.web import PluginMultiDict
 
 SESSION_KEY = "telegram-A:GroupMessage:room/话题#5"
@@ -81,6 +82,35 @@ def set_request_json(monkeypatch):
 
 def _response_json(response):
     return json.loads(response.body.decode("utf-8"))
+
+
+async def test_mysql_url_is_write_only_and_blank_updates_keep_it(
+    tmp_path, set_request_json
+):
+    config_path = tmp_path / "config.json"
+    config = AstrBotConfig(str(config_path), default_config={"mysql_url": ""})
+    api = ChatWebAPI(
+        SimpleNamespace(
+            config=config,
+            context_mgr=SimpleNamespace(reload_compressor=lambda: None),
+            debouncer=None,
+        )
+    )
+    assert (await api.get_config())["mysql_url_set"] is False
+
+    url = "mysql+aiomysql://test:fake-password@localhost/test_db"
+    set_request_json({"mysql_url": url})
+    assert await api.update_config() == {"ok": True}
+    saved = await api.get_config()
+    assert saved["mysql_url"] == ""
+    assert saved["mysql_url_set"] is True
+
+    for blank in ("", " \t"):
+        set_request_json({"mysql_url": blank})
+        assert await api.update_config() == {"ok": True}
+        assert config["mysql_url"] == url
+    persisted = json.loads(config_path.read_text(encoding="utf-8-sig"))
+    assert persisted["mysql_url"] == url
 
 
 async def test_list_sessions_caps_page_size(make_api, monkeypatch):
