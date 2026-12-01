@@ -263,6 +263,10 @@ class InflightManager:
             if staged_msgs and state.generation == generation:
                 state.buffer = staged_msgs + state.buffer
 
+    def generation(self, session_key: str) -> int:
+        """Return the conversation generation for guarding deferred work."""
+        return self._get_state(session_key).generation
+
     async def reset_session(self, session_key: str) -> int:
         """Reset session buffer and increment generation on session clear/switch.
 

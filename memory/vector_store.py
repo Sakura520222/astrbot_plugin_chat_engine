@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from astrbot.api import logger
 
 from ..utils import shanghai_now_iso as _shanghai_now_iso
+from .errors import MemoryCapacityError
 
 if TYPE_CHECKING:
     from astrbot.core.db.vec_db.faiss_impl.vec_db import FaissVecDB
@@ -107,14 +108,30 @@ class LongTermMemoryStore:
         content: str,
         source: str = "tool",
         pinned: bool = False,
+        max_count: int | None = None,
     ) -> str | None:
-        """保存一条长期记忆，返回记忆 ID。失败返回 None。"""
+        """保存一条长期记忆，返回记忆 ID。失败返回 None。
+
+        Args:
+            max_count: 容量上限。达到上限时在锁内拒绝写入（容量检查与写入
+                同一把锁，避免并发下超限），抛出 MemoryCapacityError。
+        """
         if not self.available:
             return None
         async with self._get_lock(session_key):
             vec_db = await self.get_or_create(session_key)
             if not vec_db:
                 return None
+            if max_count is not None and max_count > 0:
+                try:
+                    current = await self.list_all(session_key)
+                except Exception as e:
+                    logger.error(f"[Memory] 统计长期记忆数量失败: {e}")
+                    return None
+                if len(current) >= max_count:
+                    raise MemoryCapacityError(
+                        f"Long-term memory is full (limit: {max_count})."
+                    )
             try:
                 mid = uuid.uuid4().hex
                 metadata = {
@@ -222,18 +239,24 @@ class LongTermMemoryStore:
                 return False
 
     async def delete(self, session_key: str, doc_id: str) -> bool:
-        """删除指定长期记忆。"""
+        """删除指定长期记忆。ID 不存在时返回 False（不伪造成功）。"""
         if not self.available:
             return False
-        vec_db = await self.get_or_create(session_key)
-        if not vec_db:
-            return False
-        try:
-            await vec_db.delete(doc_id)
-            return True
-        except Exception as e:
-            logger.error(f"[Memory] 删除长期记忆失败: {e}")
-            return False
+        async with self._get_lock(session_key):
+            vec_db = await self.get_or_create(session_key)
+            if not vec_db:
+                return False
+            try:
+                # 先确认存在，再删除；faiss delete 对不存在的 id 也可能返回
+                # 成功，直接调用会把"没删到"伪装成成功
+                existing = await self._get_doc_by_id(vec_db, doc_id)
+                if not existing:
+                    return False
+                await vec_db.delete(doc_id)
+                return True
+            except Exception as e:
+                logger.error(f"[Memory] 删除长期记忆失败: {e}")
+                return False
 
     async def list_all(self, session_key: str) -> list[dict]:
         """列出所有长期记忆（用于 WebUI）。"""

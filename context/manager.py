@@ -3,6 +3,7 @@ user message formatting, and compression triggering.
 """
 
 import asyncio
+import json
 import re
 
 from astrbot.api import logger
@@ -12,8 +13,9 @@ from astrbot.core.utils.llm_metadata import LLM_METADATAS
 
 from ..db.persona_repo import PersonaRepository
 from ..db.session_repo import SessionRepository
-from ..utils.config import cfg_int
-from .compressor import BaseCompressor, ContextCompressorFactory
+from ..utils import shanghai_now_iso
+from ..utils.config import cfg_bool, cfg_int
+from .compressor import BaseCompressor, ContextCompressorFactory, TokenBasedCompressor
 from .inflight import InflightManager
 from .semantics import (
     MessageSemantics,
@@ -31,8 +33,7 @@ from .token_counter import TokenEstimator
 class ChatContextManager:
     """上下文管理器 — 管理会话、用户标识、上下文存取与压缩
 
-    会话锁生命周期: _session_locks 按 session_key (platform:group_id / platform:private:sender_id)
-    索引，随会话数增长但不会无限膨胀。同一插件实例中活跃会话数有限，无需定期清理。
+    Locks and stored context use the finalized framework session identity.
     """
 
     _session_locks: dict[str, asyncio.Lock]
@@ -52,15 +53,15 @@ class ChatContextManager:
         self.provider_getter = provider_getter
         self.image_store = image_store
         self.astrbot_config_getter = astrbot_config_getter
-        self.compressor: BaseCompressor = ContextCompressorFactory.create(
-            config, provider_getter
-        )
+        self.compressor: BaseCompressor = ContextCompressorFactory.create(config)
         self.token_counter = TokenEstimator()
         self.inflight_mgr = InflightManager()
         self.nicknames = NicknameCache()
-        self._cached_modalities: list[str] | None = None
-        self._cached_max_context_tokens: int | None = None
         self._session_locks: dict[str, asyncio.Lock] = {}
+        self.utility_repo = None
+        self.archive_repo = None
+        self.on_compressed = None
+        self.on_reset = None
 
     def get_session_lock(self, session_key: str) -> asyncio.Lock:
         """获取会话级别的异步锁，确保同一会话的消息串行处理。
@@ -72,17 +73,8 @@ class ChatContextManager:
         return self._session_locks[session_key]
 
     def build_session_key(self, event) -> str:
-        """根据消息事件构建会话 key。
-
-        群聊: "{platform}:{group_id}"
-        私聊: "{platform}:private:{sender_id}"
-        """
-        platform = event.get_platform_name() or "unknown"
-        group_id = event.get_group_id()
-        if group_id:
-            return f"{platform}:{group_id}"
-        sender_id = event.get_sender_id() or "unknown"
-        return f"{platform}:private:{sender_id}"
+        """Use the framework's finalized routing identity as the session key."""
+        return event.unified_msg_origin
 
     def is_group_message(self, event) -> bool:
         """判断是否为群聊消息"""
@@ -255,30 +247,35 @@ class ChatContextManager:
         except Exception:
             return False
         target_id = reply.message_id
-        for row in reversed(rows):
-            if row.get("role") not in ("user", "observed"):
-                continue
-            if str(row.get("message_id", "") or "") != target_id:
-                continue
-            sid, name = self._row_identity(row)
-            if sid and not reply.sender_id:
-                reply.sender_id = sid
-                reply.is_bot = bool(self_id) and sid == self_id
-                # 学习引用作者昵称（平台未提供时的次优来源）
-                if name:
-                    try:
-                        self.nicknames.remember(
-                            str(event.get_platform_name() or ""), sid, name
-                        )
-                    except Exception:
-                        pass
-            if name and not reply.sender_name:
-                reply.sender_name = name
-            body = self._row_body_text(row)
-            if body and not reply.text:
-                reply.text = sanitize_untrusted(body)[:200]
-            return True
+        for parent in reversed(rows):
+            for row in reversed(parent.get("batch_members") or [parent]):
+                if self._fill_reply_from_row(row, reply, event, self_id, target_id):
+                    return True
         return False
+
+    def _fill_reply_from_row(self, row, reply, event, self_id, target_id) -> bool:
+        if row.get("role") not in ("user", "observed"):
+            return False
+        if str(row.get("message_id", "") or "") != target_id:
+            return False
+        sid, name = self._row_identity(row)
+        if sid and not reply.sender_id:
+            reply.sender_id = sid
+            reply.is_bot = bool(self_id) and sid == self_id
+            # 学习引用作者昵称（平台未提供时的次优来源）
+            if name:
+                try:
+                    self.nicknames.remember(
+                        str(event.get_platform_id() or ""), sid, name
+                    )
+                except Exception:
+                    pass
+        if name and not reply.sender_name:
+            reply.sender_name = name
+        body = self._row_body_text(row)
+        if body and not reply.text:
+            reply.text = sanitize_untrusted(body)[:200]
+        return True
 
     def should_respond(self, event) -> bool:
         """判断是否应该响应此消息。
@@ -289,7 +286,7 @@ class ChatContextManager:
         if not self.is_group_message(event):
             return True  # 私聊始终响应
 
-        if not self.config.get("require_at_in_group", True):
+        if not cfg_bool(self.config, "require_at_in_group", True):
             return True  # 配置为不需要@，响应所有群消息
 
         return event.is_at_or_wake_command  # 需要@Bot
@@ -304,21 +301,9 @@ class ChatContextManager:
             return []
 
     async def get_max_context_tokens(self, provider) -> int:
-        """获取模型最大上下文 Token 数。
-
-        查找顺序（对齐 AstrBot 本体的三级逻辑 astr_main_agent）：
-        1. provider 配置中用户手填的 max_context_tokens；
-        2. AstrBot LLM_METADATAS 模型元数据 — 本插件抑制了 AstrBot 默认
-           agent 流程，本体在流程内的回填不会执行，需自行查询。元数据由
-           AstrBot 启动时异步拉取并就地更新，进程内共享，直接读取零开销；
-        3. 缓存的备选值（provider 不可用时兜底）；
-        4. AstrBot 全局 provider_settings.fallback_max_context_tokens。
-
-        取到有效值时缓存到实例变量并回填到插件配置，确保 provider 不可用
-        时也有合理的备选值，同时 WebUI 可显示检测到的值。
-        """
+        """Read this provider's context limit without changing saved settings."""
         try:
-            max_tokens = provider.provider_config.get("max_context_tokens", 0)
+            max_tokens = cfg_int(provider.provider_config, "max_context_tokens", 0)
         except Exception:
             max_tokens = 0
         if max_tokens <= 0:
@@ -330,50 +315,30 @@ class ChatContextManager:
             except Exception:
                 max_tokens = 0
         if max_tokens > 0:
-            self._cached_max_context_tokens = max_tokens
-            # 仅在值变化时回填并持久化，避免每条消息都写磁盘
-            if self.config.get("fallback_max_context_tokens") != max_tokens:
-                self.config["fallback_max_context_tokens"] = max_tokens
-                try:
-                    loop = asyncio.get_running_loop()
-                    await loop.run_in_executor(None, self.config.save_config)
-                except Exception:
-                    pass
             return max_tokens
-        # provider 未报告，使用缓存的备选值
-        if self._cached_max_context_tokens is not None:
-            return self._cached_max_context_tokens
-        # AstrBot 全局 fallback（与本体的最终兜底一致，默认 128000）
         if self.astrbot_config_getter:
             try:
-                astrbot_config = self.astrbot_config_getter()
-                settings = getattr(astrbot_config, "provider_settings", None)
-                if settings:
-                    return cfg_int(settings, "fallback_max_context_tokens", 128000)
+                settings = self.astrbot_config_getter().get("provider_settings", {})
+                default = cfg_int(settings, "fallback_max_context_tokens", 0)
             except Exception:
-                pass
-        return 128000
+                default = 0
+        else:
+            default = 0
+        return (
+            default
+            if default > 0
+            else max(1, cfg_int(self.config, "fallback_max_context_tokens", 128000))
+        )
 
     async def get_modalities(self, provider) -> list[str]:
-        """获取模型支持的模态能力列表。
-
-        优先从 provider 配置获取，成功时缓存到实例变量，
-        确保 provider 不可用时也有合理的备选值。
-
-        返回值示例: ["text", "tool_use", "image"]
-        默认值（保守策略）: ["text", "tool_use"] — 不含 image，避免发送不支持的内容。
-        """
+        """Return capabilities for this provider, using conservative defaults."""
         default_modalities = ["text", "tool_use"]
         try:
             modalities = provider.provider_config.get("modalities", None)
         except Exception:
             modalities = None
-        if modalities and isinstance(modalities, list) and len(modalities) > 0:
-            self._cached_modalities = modalities
+        if isinstance(modalities, list) and modalities:
             return modalities
-        # provider 未报告，使用缓存的备选值
-        if self._cached_modalities:
-            return self._cached_modalities
         return default_modalities
 
     async def _store_images_for_messages(self, messages: list[dict]) -> list[dict]:
@@ -391,6 +356,11 @@ class ChatContextManager:
                 msg = {
                     **msg,
                     "content": await self.image_store.store_message_images(content),
+                }
+            if members := msg.get("batch_members"):
+                msg = {
+                    **msg,
+                    "batch_members": await self._store_images_for_messages(members),
                 }
             stored.append(msg)
         return stored
@@ -432,12 +402,9 @@ class ChatContextManager:
         被 append_and_save 和 record_passive_message 共用的内部方法。
         未传入 provider 时会尝试通过 provider_getter 自行获取，以确保压缩逻辑正常工作。
         """
-        try:
-            existing = await self.repo.get_context(session_key)
-        except Exception:
-            existing = []
-
-        messages = existing + new_messages
+        existing = await self.repo.get_context(session_key)
+        original = existing + new_messages
+        messages = original
 
         # 压缩检查：未传入 provider 时尝试自行获取
         _provider = None
@@ -445,13 +412,18 @@ class ChatContextManager:
             _provider = provider
             if _provider is None and self.provider_getter:
                 try:
-                    _provider = self.provider_getter()
+                    _provider = self.provider_getter(session_key)
                 except Exception:
                     pass
             max_tokens = 0
             if _provider:
                 max_tokens = await self.get_max_context_tokens(_provider)
-            messages = await self.compressor.compress(messages, max_tokens)
+            if isinstance(self.compressor, TokenBasedCompressor):
+                messages = await self.compressor.compress(
+                    messages, max_tokens, summary_provider=_provider
+                )
+            else:
+                messages = await self.compressor.compress(messages, max_tokens)
         except Exception as e:
             _provider_name = (
                 type(_provider).__name__ if _provider is not None else "None"
@@ -464,10 +436,19 @@ class ChatContextManager:
             )
 
         # 保存前: 将新消息中的 inline 图片替换为 image_ref 引用
+        compressed_rows = messages
         messages = await self._store_images_for_messages(messages)
 
         await self.repo.save_context(session_key, messages)
-
+        if (
+            self.on_compressed
+            and original is not compressed_rows
+            and original != compressed_rows
+        ):
+            try:
+                await self.on_compressed(session_key, _provider, original)
+            except Exception:
+                logger.exception("[ChatEngine] Could not queue memory summary")
         return messages
 
     async def append_and_save(
@@ -511,8 +492,73 @@ class ChatContextManager:
         """
         await self._load_compress_save(session_key, [assistant_msg], provider=provider)
 
+    async def _reset_buffers(self, key: str) -> None:
+        await self.inflight_mgr.reset_session(key)
+        if self.on_reset:
+            await self.on_reset(key)
+
+    async def clear_session_state(
+        self, key: str, *, umo: str | None = None, delete: bool = False
+    ) -> int:
+        """Clear or delete a conversation and reset pending work under its lock."""
+        async with self.get_session_lock(key):
+            if delete:
+                if not await self.repo.delete_session(key):
+                    return -1
+                count = 0
+            else:
+                count = await self.repo.clear_session(key)
+            if self.utility_repo and (
+                umo
+                or key.split(":", 2)[1:2]
+                in (["GroupMessage"], ["FriendMessage"], ["OtherMessage"])
+            ):
+                await self.utility_repo.clear_digest(key, umo=umo or key)
+            await self._reset_buffers(key)
+        return count
+
+    async def archive_current_session(self, key: str, title: str | None) -> bool:
+        """Archive the latest context, then reset the active conversation."""
+        async with self.get_session_lock(key):
+            current = await self.repo.get_context(key)
+            if current:
+                await self.archive_repo.rotate_context(
+                    key, title or self._archive_title(), current
+                )
+            await self._reset_buffers(key)
+        return bool(current)
+
+    @staticmethod
+    def _archive_title() -> str:
+        return f"自动归档 ({shanghai_now_iso()[:16].replace('T', ' ')})"
+
+    async def restore_session_archive(
+        self, key: str, archive_id: int, *, title: str | None = None
+    ) -> str:
+        """Validate a snapshot before atomically swapping it with active history."""
+        async with self.get_session_lock(key):
+            target = await self.archive_repo.get_by_id(archive_id)
+            if not target:
+                raise LookupError("Archive not found")
+            if target.session_key != key:
+                raise PermissionError("Archive belongs to another session")
+            messages = await asyncio.to_thread(json.loads, target.messages_json)
+            if not isinstance(messages, list) or any(
+                not isinstance(row, dict) for row in messages
+            ):
+                raise ValueError("Invalid archive messages")
+            messages = await self._store_images_for_messages(messages)
+            current = await self.repo.get_context(key)
+            await self.archive_repo.rotate_context(
+                key,
+                title or self._archive_title(),
+                current,
+                target=target,
+                restored=messages,
+            )
+            await self._reset_buffers(key)
+            return target.title or "未命名"
+
     def reload_compressor(self):
         """重新加载压缩器 (配置变更后调用)"""
-        self.compressor = ContextCompressorFactory.create(
-            self.config, self.provider_getter
-        )
+        self.compressor = ContextCompressorFactory.create(self.config)

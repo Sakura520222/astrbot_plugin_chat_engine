@@ -1,12 +1,13 @@
 """Archived session CRUD operations — multi-session support."""
 
+import asyncio
 import json
 
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from ..utils import shanghai_now as _shanghai_now
-from .models import CEArchivedSession
+from .models import CEArchivedSession, ChatSession
 
 
 class ArchivedSessionRepository:
@@ -44,6 +45,52 @@ class ArchivedSessionRepository:
             await session.commit()
             await session.refresh(row)
             return row
+
+    async def rotate_context(
+        self,
+        key: str,
+        title: str,
+        current: list[dict],
+        *,
+        target: CEArchivedSession | None = None,
+        restored: list[dict] | None = None,
+    ) -> None:
+        """Rotate history and counters atomically while the caller holds its session lock."""
+        current_json = await asyncio.to_thread(json.dumps, current, ensure_ascii=False)
+        restored_json = await asyncio.to_thread(
+            json.dumps, restored or [], ensure_ascii=False
+        )
+        async with self._factory.begin() as session:
+            active = await session.scalar(
+                select(ChatSession).where(ChatSession.session_key == key)
+            )
+            now = _shanghai_now()
+            if current:
+                session.add(
+                    CEArchivedSession(
+                        session_key=key,
+                        title=title,
+                        messages_json=current_json,
+                        message_count=len(current),
+                        prompt_tokens=(active.prompt_tokens or 0) if active else 0,
+                        completion_tokens=(active.completion_tokens or 0)
+                        if active
+                        else 0,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+            if active is None:
+                active = ChatSession(session_key=key, created_at=now)
+                session.add(active)
+            active.messages_json = restored_json
+            active.prompt_tokens = (target.prompt_tokens or 0) if target else 0
+            active.completion_tokens = (target.completion_tokens or 0) if target else 0
+            active.updated_at = now
+            if target:
+                await session.execute(
+                    delete(CEArchivedSession).where(CEArchivedSession.id == target.id)
+                )
 
     async def copy_archive(
         self, session_key: str, archive_id: int

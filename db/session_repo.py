@@ -3,7 +3,7 @@
 import asyncio
 import json
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from ..utils import shanghai_now as _shanghai_now
@@ -152,7 +152,10 @@ class SessionRepository:
         conditions = []
         if query:
             conditions.append(ChatSession.session_key.icontains(query, autoescape=True))
-        private = ChatSession.session_key.contains(":private:")
+        private = or_(
+            ChatSession.session_key.contains(":private:"),
+            ChatSession.session_key.contains(":FriendMessage:"),
+        )
         if kind in {"private", "group"}:
             conditions.append(private if kind == "private" else ~private)
 

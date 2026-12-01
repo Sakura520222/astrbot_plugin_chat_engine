@@ -38,7 +38,7 @@ function createManagement() {
         const content = root.querySelector('.ledger-records');
         const meta = root.querySelector('.ledger-meta');
         let data, request = 0;
-        const toolsStatus = tool => tool.available === false ? 'unavailable' : tool.enabled ? 'on' : 'off';
+        const toolsStatus = tool => !tool.enabled ? 'off' : tool.effective ? 'on' : 'unavailable';
 
         async function load() {
             const token = ++request;
@@ -75,8 +75,8 @@ function createManagement() {
                     return `<section class="ledger-group"><h2>${label} <span class="muted">${number(group.length)}</span></h2>${group.map(row => {
                         const status = toolsStatus(row);
                         return `<article class="record-row"><div><h3><code>${e(row.name)}</code> <span class="tag ${status === 'on' ? 'positive' : ''}">${{ on: '已启用', off: '已停用', unavailable: '不可用' }[status]}</span></h3>
-                            ${row.description ? `<details class="record-details"><summary>工具说明</summary><p>${e(row.description)}</p></details>` : ''}</div>
-                            ${btn('tool-toggle', status === 'on' ? '停用' : '启用', { id: row.name, disabled: status === 'unavailable' })}</article>`;
+                            ${status === 'unavailable' ? '<p class="muted">已允许，但受全局设置或运行状态限制。</p>' : ''}${row.description ? `<details class="record-details"><summary>工具说明</summary><p>${e(row.description)}</p></details>` : ''}</div>
+                            ${btn('tool-toggle', row.enabled ? '停用' : '启用', { id: row.name })}</article>`;
                     }).join('')}</section>`;
                 }).join('') || empty(all.length ? '未找到工具' : '暂无工具', all.length ? '换个关键词，或查看所有状态。' : '点击「重新扫描」查找已注册的工具。');
             } else {
@@ -129,7 +129,7 @@ function createManagement() {
             const operations = {
                 'persona-delete': [`${path}/${id}/delete`, '已删除人格'],
                 'persona-default': [`${path}/${id}/set_default`, '已更新默认人格'],
-                'tool-toggle': [`${path}/${id}/${row.enabled ? 'disable' : 'enable'}`, row.enabled ? '工具已停用' : '工具已启用'],
+                'tool-toggle': [`${path}/${id}/${row.enabled ? 'disable' : 'enable'}`, row.enabled ? '已停用此工具' : '已允许此工具'],
                 'quota-reset': [`${path}/reset`, '已重置配额', { quota_key: id, date: data.date }],
             };
             if (!Object.hasOwn(operations, action)) return;

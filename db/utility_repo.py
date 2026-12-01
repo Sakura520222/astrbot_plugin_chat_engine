@@ -113,7 +113,7 @@ class UtilityRepository:
     async def session_keys(self) -> set[str]:
         async with self._factory() as db:
             query = select(SessionPolicy.session_key).union(
-                select(Reminder.session_key)
+                select(Reminder.session_key), select(SessionOrigin.session_key)
             )
             return set(await db.scalars(query))
 
@@ -152,6 +152,8 @@ class UtilityRepository:
             if policy is None:
                 policy = SessionPolicy(scope=scope, session_key=key, umo=umo)
                 db.add(policy)
+            if key == umo:
+                policy.session_key = key
             policy.persona_id = persona_id
             policy.quiet_start = quiet_start
             policy.quiet_end = quiet_end
@@ -212,7 +214,13 @@ class UtilityRepository:
         async with self._factory() as db:
             scopes = select(SessionPolicy.scope).where(SessionPolicy.session_key == key)
             if umo:
-                scopes = scopes.where(SessionPolicy.scope == _scope(umo))
+                scopes = (
+                    select(SessionPolicy.scope).where(
+                        SessionPolicy.scope == _scope(umo)
+                    )
+                    if key == umo
+                    else scopes.where(SessionPolicy.scope == _scope(umo))
+                )
             await db.execute(delete(DigestSource).where(DigestSource.scope.in_(scopes)))
             await db.commit()
 
@@ -244,7 +252,8 @@ class UtilityRepository:
 
     async def list_reminders(self, key: str, *, umo: str) -> list[Reminder]:
         query = select(Reminder).where(
-            Reminder.session_key == key, Reminder.scope == _scope(umo)
+            Reminder.scope == _scope(umo),
+            True if key == umo else Reminder.session_key == key,
         )
         query = query.order_by(
             (Reminder.status == "pending").desc(), Reminder.due_at.desc(), Reminder.id
@@ -277,7 +286,9 @@ class UtilityRepository:
         retry_at: datetime | None = None,
     ) -> bool:
         query = update(Reminder).where(
-            Reminder.session_key == key, Reminder.id == ident, Reminder.status == before
+            True if key == umo else Reminder.session_key == key,
+            Reminder.id == ident,
+            Reminder.status == before,
         )
         if umo is not None:
             query = query.where(Reminder.scope == _scope(umo))

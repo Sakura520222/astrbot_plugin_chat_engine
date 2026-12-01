@@ -10,6 +10,7 @@ from pathlib import Path
 from astrbot.api import logger
 
 from ..utils import shanghai_now_iso as _shanghai_now_iso
+from .errors import MemoryCapacityError
 
 
 class ShortTermMemoryStore:
@@ -65,10 +66,27 @@ class ShortTermMemoryStore:
         tmp.write_text(text, "utf-8")
         tmp.replace(path)
 
-    async def add(self, session_key: str, content: str, source: str = "tool") -> str:
-        """新增一条短期记忆，返回记忆 ID。"""
+    async def add(
+        self,
+        session_key: str,
+        content: str,
+        source: str = "tool",
+        max_count: int | None = None,
+    ) -> str:
+        """新增一条短期记忆，返回记忆 ID。
+
+        Args:
+            max_count: 容量上限。达到上限时在锁内拒绝写入（容量检查与写入
+                同一把锁，避免并发下超限），抛出 MemoryCapacityError。
+        """
         async with self._get_lock(session_key):
             data = await self.load(session_key)
+            if max_count is not None and max_count > 0:
+                if len(data["memories"]) >= max_count:
+                    raise MemoryCapacityError(
+                        f"Short-term memory is full (limit: {max_count}). "
+                        f"Wait for auto-summary to clean up."
+                    )
             now = _shanghai_now_iso()
             mid = uuid.uuid4().hex
             data["memories"].append(
@@ -136,14 +154,28 @@ class ShortTermMemoryStore:
         deletes: list[str],
         adds: list[dict],
         updates: dict[str, str],
+        *,
+        summary_turn: int | None = None,
+        max_count: int | None = None,
     ) -> None:
-        """根据总结结果批量更新短期记忆。"""
+        """根据总结结果批量更新短期记忆（仅压缩短期记忆，不触碰长期记忆）。
+
+        Args:
+            summary_turn: 总结覆盖到的轮数检查点。与记忆变更在同一次锁内
+                写入，保证 compaction 与 checkpoint 原子生效；None 时不更新。
+                应传入总结开始时的快照轮数（而非提交时的最新轮数），避免
+                把总结期间新增的轮次错误标记为已覆盖。
+            max_count: 容量上限。操作落地后仍超限时按最旧优先清理
+                （与配置语义一致：自动总结优先清理旧条目）。
+        """
         async with self._get_lock(session_key):
             data = await self.load(session_key)
             now = _shanghai_now_iso()
             delete_set = set(deletes)
             new_memories = []
             for m in data["memories"]:
+                # 快照派生的 DELETE/UPDATE 按当前状态校验：ID 已不存在的
+                # （总结期间被工具/WebUI 删除）静默跳过，不报错不伪造成功
                 if m["id"] in delete_set:
                     continue
                 if m["id"] in updates:
@@ -160,7 +192,14 @@ class ShortTermMemoryStore:
                         "source": "auto",
                     }
                 )
+            if max_count is not None and max_count > 0:
+                overflow = len(new_memories) - max_count
+                if overflow > 0:
+                    # 列表保持插入序，队首即最旧；总结期间新写入的靠后保留
+                    del new_memories[:overflow]
             data["memories"] = new_memories
+            if summary_turn is not None:
+                data["last_summary_turn"] = summary_turn
             await self.save_data(session_key, data)
 
     async def delete_session(self, session_key: str) -> None:

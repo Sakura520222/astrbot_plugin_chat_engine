@@ -12,11 +12,18 @@ function createSessionWorkspace(openSettings) {
         passthrough: '交给其他命令处理器', not_triggered: '未触发聊天', recorded: '已记为旁观消息',
         debounced: '等待合并', batch_passive: '并入消息批次', batched: '已并入另一条消息',
         buffered: '暂存，等待下轮', redirect: '重启当前模型请求', steer: '加入当前工具回合',
-        preparing: '准备模型输入', calling: '调用模型', busy: '会话正忙', no_provider: '无可用模型',
-        hook_stopped: '被框架钩子停止', model_failed: '模型均失败', failed: '处理失败', partial: '输出未完整生成',
+        preparing: '准备模型输入', calling: '调用模型', busy: '会话正忙（有任务进行中）', no_provider: '无可用模型',
+        hook_stopped: '被框架钩子停止', model_failed: '模型均失败', failed: '处理失败',
+        partial: '输出不完整（部分内容已送出）', superseded: '被更新的消息取代',
         processed: '处理完毕', no_output: '没有输出', send_failed: '存在发送失败',
-        handed_to_framework: '已交给框架发送', handed_to_platform: '已交给平台',
+        handed_to_framework: '已交给框架发送（不保证送达）', handed_to_platform: '已交给平台发送（不保证送达）',
         ok: '返回成功', error: '调用出错', no_response: '没有响应',
+        // 主动回复管理器的状态：sent / handed_to_* 都只表示已交付发送，不代表对方已收到
+        no_origin: '未识别会话来源，跳过', stale_scope: '会话来源已变化，跳过',
+        quiet: '免打扰时段，跳过', inflight: '会话正在处理消息，跳过',
+        silent: '模型决定不发言', invalidated: '被新消息作废',
+        judged_no: 'AI 判断为不插话', judged_yes: 'AI 判断为可以插话',
+        sent: '已交给平台发送（不保证送达）',
     };
     const rules = [
         ['timeout', '超时主动发言', 'timeout_enabled', '一段时间内没有新消息时尝试回复。'],
@@ -26,7 +33,10 @@ function createSessionWorkspace(openSettings) {
     let page = 1, pages = 1, rows = [], listRequest = 0, timer, started = false;
     let selected = null, section = 'context', sectionRequest = 0, archiveId = null, sectionData;
     let disposeTimeline;
-    const isPrivate = key => key.includes(':private:');
+    // Legacy keys use "platform:private:id", canonical UMO keys use "platform:FriendMessage:id".
+    const isPrivate = key => key.includes(':private:') || key.includes(':FriendMessage:');
+    // Canonical keys are UMO-shaped ("platform:MessageType:id"); older rows keep plain keys.
+    const isLegacyKey = key => !['GroupMessage', 'FriendMessage', 'OtherMessage'].includes(key.split(':', 2)[1]);
     const kindLabel = key => isPrivate(key) ? '私聊' : '群聊';
 
     function sessionPath(resource, key) {
@@ -114,7 +124,8 @@ function createSessionWorkspace(openSettings) {
         header.querySelector('h2').textContent = `${kindLabel(key)} · ${label}`;
         header.querySelector('code').textContent = key;
         header.querySelector('[data-action=session-delete]').hidden = message_count == null;
-        header.querySelector('.session-meta').textContent = [message_count == null ? null : `${number(message_count)} 条消息`,
+        header.querySelector('.session-meta').textContent = [isLegacyKey(key) ? '旧会话' : null,
+            message_count == null ? null : `${number(message_count)} 条消息`,
             archive_count == null ? null : `${number(archive_count)} 个归档`, updated_at ? `更新于 ${time(updated_at)}（北京时间）` : null].filter(Boolean).join('　·　');
     }
 
@@ -188,8 +199,20 @@ function createSessionWorkspace(openSettings) {
             renderTimeline(data, sessionPath('sessions', selected.session_key));
         } else if (section === 'preview') {
             const filter = data.filter_summary;
-            body.innerHTML = `<h3>模型输入预览</h3><p class="muted">这是按${data.umo ? '所选会话规则' : '默认模型和人格'}生成的预览。实际回复请看「回复诊断」。</p>${data.origins?.length > 1 ? originControl(data) : ''}
-                ${facts([['Provider', data.provider || '未识别'], ['支持的输入类型', (data.modalities || []).join(' / ') || '—'], ['估算 Token', number(data.estimated_tokens)], ['消息条数', number(data.context_count)]])}
+            const limits = data.preview_limits || {};
+            const factsRows = [
+                ['Provider', data.provider || '未识别'],
+                ['支持的输入类型', (data.modalities || []).join(' / ') || '—'],
+                ['估算 Token', number(data.estimated_tokens)],
+                ['消息条数', data.omitted_messages
+                    ? `最近 ${number(data.preview_messages)} 条（更早 ${number(data.omitted_messages)} 条未列出）`
+                    : number(data.context_count)],
+            ];
+            if (data.environment) factsRows.push(['群聊环境（缓存）', data.environment]);
+            body.innerHTML = `<h3>模型输入预览</h3><p class="muted">这是按${data.umo ? '所选会话规则' : '默认模型和人格'}生成的预览。实际回复请看「回复诊断」。</p>
+                <p class="muted">预览为近似值：图片等媒体只显示占位符，不加载原图；每段文字最多 ${number(limits.max_text_chars ?? 2000)} 字。运行时还会注入当前时间、群信息和记忆等环境内容，这里未完整展示。</p>
+                ${data.origins?.length > 1 ? originControl(data) : ''}
+                ${facts(factsRows)}
                 ${filter ? `<p class="muted">过滤结果：图片 ${number(filter.fixed_image_blocks)}、音频 ${number(filter.fixed_audio_blocks)}，修正工具消息 ${number(filter.fixed_tool_messages)}、移除调用 ${number(filter.removed_tool_calls)}。</p>` : ''}
                 <details class="disclosure"><summary>系统提示词 · ${number(data.system_prompt_length)} 字</summary><pre>${e(data.system_prompt || '无')}</pre></details>
                 <details class="disclosure"><summary>启用的工具 · ${number(data.tool_count)}</summary><p class="mono">${e((data.tools || []).join(' · ') || '无')}</p></details>`;
@@ -213,18 +236,21 @@ function createSessionWorkspace(openSettings) {
         } else if (section === 'proactive') {
             const [registry, config, utility] = data;
             const current = (registry.sessions || []).find(row => row.session_key === selected.session_key) || {};
-            const on = config.enable_proactive;
+            const on = registry.enabled;
+            const scoped = utility.umo === selected.session_key && !isLegacyKey(selected.session_key);
             const descriptions = [config.proactive_timeout_minutes ? `${config.proactive_timeout_minutes} 分钟 · 触发概率 ${config.proactive_timeout_probability ?? '—'}%` : '',
                 config.proactive_round_interval ? `每 ${config.proactive_round_interval} 条消息` : '全局间隔为 0，不会触发',
                 config.proactive_ai_judge_interval ? `每 ${config.proactive_ai_judge_interval} 条消息` : '全局间隔为 0，不会触发'];
             body.innerHTML = `<div class="row-between"><h3>会话主动回复</h3>${btn('proactive-settings', '全局设置')}</div>
-                <p class="callout">${on ? '这些规则只影响当前会话。建议只开启「轮数触发」或「AI 判断插话」中的一项。' : '主动回复已全局关闭。要使用这些规则，请先在设置中启用主动回复，然后重启插件。'}</p>
+                <p class="callout">${on ? '这些规则只影响当前会话，并对下方选中的会话来源生效。建议只开启「轮数触发」或「AI 判断插话」中的一项。' : '主动回复当前没有运行。要使用这些规则，请先在设置里启用「主动回复」，然后重启插件。'}</p>
+                ${originControl(utility)}
+                ${isLegacyKey(selected.session_key) ? '<p class="muted">这是旧会话，不能开启主动回复。请在对应聊天中发一条消息，再打开新会话。</p>' : ''}
                 <div class="record-list">${rules.map(([id, title, field, hint], index) => {
-                    const applies = id === 'timeout' || !isPrivate(selected.session_key);
-                    const enabled = current[field];
+                    const applies = id === 'timeout' || selected.session_key.split(':', 2)[1] === 'GroupMessage';
+                    const enabled = on && scoped && current.umo === utility.umo && current[field];
                     return `<article class="record-row"><div><h4>${title} <span class="tag ${enabled && applies ? 'positive' : ''}">${!applies ? '仅群聊' : enabled ? '已启用' : '已停用'}</span></h4>
                         <p class="muted">${hint}${descriptions[index] && applies ? ` ${e(descriptions[index])}。` : ''}</p></div>
-                        ${btn('rule-toggle', enabled ? '停用' : '启用', { id, disabled: !on || !applies })}</article>`;
+                        ${btn('rule-toggle', enabled ? '停用' : '启用', { id, disabled: !on || !applies || !scoped })}</article>`;
                 }).join('')}</div>${renderReminders(utility)}`;
         }
         $('utility-origin')?.addEventListener('change', event => {
@@ -269,10 +295,13 @@ function createSessionWorkspace(openSettings) {
     }
 
     function renderReminders(data) {
+        if (!data.umo) {
+            return `<section class="subsection"><h4>提醒</h4><p class="muted">在上方选择会话来源后，可以查看和取消已设置的提醒。</p></section>`;
+        }
         return `<section class="subsection"><h4>提醒</h4><p class="muted">在聊天中发送 <code>/ce_remind 15 喝水</code> 创建提醒。时间按上海时区显示。</p>
-            ${originControl(data)}${data.umo ? `<div class="record-list">${(data.reminders || []).map(row => `<article class="record-row"><div>
+            <div class="record-list">${(data.reminders || []).map(row => `<article class="record-row"><div>
                 <p class="memory-text">${e(row.text)}</p><p class="muted">${e(time(row.due_at))} · ${e(row.status_label)} · <code>${e(row.id)}</code></p></div>
-                ${row.status === 'pending' ? btn('reminder-cancel', '取消提醒', { id: row.id }) : ''}</article>`).join('') || empty('当前会话没有提醒')}</div>` : ''}</section>`;
+                ${row.status === 'pending' ? btn('reminder-cancel', '取消提醒', { id: row.id }) : ''}</article>`).join('') || empty('当前会话没有提醒')}</div></section>`;
     }
 
     function bindHistoryImages(container) {
@@ -410,6 +439,7 @@ function createSessionWorkspace(openSettings) {
                 const label = roleLabels.get(msg.role) || msg.role || '未知';
                 const content = typeof msg.content === 'string' ? e(msg.content) : (Array.isArray(msg.content) ? msg.content.map(part => {
                     if (part.type === 'text') return e(part.text);
+                    if (part.redacted) return part.type === 'audio' ? '[音频]' : '[图片]';
                     if (part.type === 'history_image' && history) return `<details class="history-image" name="history-image" data-index="${e(part.index)}" data-part="${e(part.part)}" data-stamp="${e(part.stamp)}"><summary>${part.remote ? '<span>加载外链原图</span>' : '<span>查看原图</span><img class="history-thumb" alt="缩略图" hidden>'}</summary><p class="history-media-status muted" role="status"></p><img class="history-original" alt="消息原图" referrerpolicy="no-referrer" hidden></details>`;
                     if (part.type === 'image_url' || part.type === 'image_ref') return '[图片]';
                     return `[${e(part.type || '附件')}]`;
@@ -548,9 +578,15 @@ function createSessionWorkspace(openSettings) {
         if (action === 'rule-toggle') {
             const rule = rules.find(([value]) => value === id);
             if (!rule) return;
-            const current = sectionData[0].sessions?.find(row => row.session_key === key);
+            const [registry, , utility] = sectionData;
+            const current = registry.sessions?.find(row => row.session_key === key);
+            const umo = utility?.umo || selected.umo;
+            if (!umo) {
+                notice('请先选择会话来源，再开启主动回复规则。', true);
+                return;
+            }
             return mutate(button, `session:${key}`, async () => {
-                await post(`${sessionPath('proactive', key)}/${id}`, { enabled: !current?.[rule[2]] });
+                await post(`${sessionPath('proactive', key)}/${id}`, { enabled: !current?.[rule[2]], umo });
                 notice('已更新主动回复规则');
                 if (record === selected && section === 'proactive') await showSection();
             });

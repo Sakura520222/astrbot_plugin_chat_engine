@@ -1,6 +1,9 @@
 """Tool state manager — tracks enabled/disabled tools using the database."""
 
+from collections.abc import Callable
+
 from astrbot.api import logger
+from astrbot.core.agent.tool import ToolSet
 
 from ..db.tool_config_repo import ToolConfigRepository
 from .scanner import ToolScanner
@@ -61,13 +64,101 @@ class ChatToolManager:
         await self.repo.set_tool_enabled(tool_name, False)
         self._cached_disabled = None
 
-    async def build_active_tool_set(self):
-        """构建已启用工具的 ToolSet"""
-        enabled = await self.get_enabled_names()
-        return self.scanner.build_active_tool_set(enabled)
+    async def build_active_tool_set(
+        self, eligible: Callable[[object], bool] | None = None
+    ):
+        """构建已启用工具的 ToolSet。
 
-    async def build_tool_description_text(self) -> str:
-        """构建已启用工具的描述文本"""
+        Args:
+            eligible: 可选谓词 (tool -> bool)。返回 False 的工具在数据库启用
+                状态下仍被剔除，用于运行期开关（如按配置隐藏 Chat Engine
+                自带工具）。谓词抛异常时按不通过处理（fail closed）。
+
+        Returns:
+            ToolSet: 同名工具按框架 ToolSet.add_tool 语义去重后的有效工具集。
+        """
         enabled = await self.get_enabled_names()
-        tools_info = self.scanner.scan_all_tools()
-        return self.scanner.build_tool_description_text(tools_info, enabled)
+        return self.scanner.build_active_tool_set(enabled, eligible=eligible)
+
+    async def can_execute(self, tool) -> bool:
+        """执行前防御性守卫：数据库未禁用 且 真实可用。
+
+        用于工具实际执行前复核（如拦截其他插件经 hook 注入的、与本地已
+        禁用工具同名的提案）。判定 fail closed：tool 为空或检查抛异常
+        时返回 False。
+
+        DB 禁用偏好复用缓存（缓存仅经本管理器的 enable/disable/refresh
+        变化）；可用性（active / 所属插件激活）实时检查。
+        """
+        try:
+            if tool is None:
+                return False
+            if tool.name in await self._get_disabled_tools_cached():
+                return False
+            return self.scanner.is_tool_available(tool)
+        except Exception as e:
+            logger.warning(f"[ChatEngine] 工具执行守卫检查失败: {e}")
+            return False
+
+    async def filter_tool_set(
+        self, tool_set, eligible: Callable[[object], bool] | None = None
+    ) -> ToolSet:
+        """过滤（可能被 hook 增补过的）工具集，返回新 ToolSet。
+
+        规则：
+        - 名称在数据库中被禁用的工具一律剔除——包括 hook 注入的同名
+          临时工具，防止以同名提案绕过本地禁用偏好；
+        - 真实可用性不通过（active=False 或所属插件已停用）的工具剔除；
+        - eligible 谓词不通过的工具剔除，语义与 build_active_tool_set 一致
+          （返回 False 或抛异常均按不通过处理，fail closed）；
+        - 其余不在 func_list 中的 hook 临时工具原样保留。
+
+        同名冲突交给 ToolSet.add_tool 按框架语义裁决。
+        """
+        filtered = ToolSet()
+        if tool_set is None:
+            return filtered
+        try:
+            tools = list(tool_set.tools)
+        except Exception:
+            return filtered
+
+        disabled = await self._get_disabled_tools_cached()
+        for tool in tools:
+            try:
+                if tool.name in disabled:
+                    continue
+                if not self.scanner.is_tool_available(tool):
+                    continue
+                if eligible is not None and not eligible(tool):
+                    continue
+            except Exception:
+                continue
+            filtered.add_tool(tool)
+        return filtered
+
+    def describe_tool_set(self, tool_set) -> list[dict]:
+        """同步生成工具集的有效快照 — 描述与实际下发 schema 同源。
+
+        上层可基于同一快照渲染 system prompt 文本与做数据库同步，
+        保证描述不会与真正传给 Provider 的工具 schema 漂移。
+
+        Returns:
+            list[dict]: 每项含 name / description / parameters(deepcopy) /
+            source / active / plugin_activated / available / handler_module_path。
+            分层标记语义见 ToolScanner 模块 docstring。
+        """
+        return self.scanner.describe_tool_set(tool_set)
+
+    async def build_tool_description_text(
+        self, eligible: Callable[[object], bool] | None = None
+    ) -> str:
+        """构建已启用工具的描述文本。
+
+        文本由与 build_active_tool_set 相同规则产出的工具集渲染，
+        保证 prompt 描述与实际下发给 Provider 的工具 schema 一致。
+        """
+        tool_set = await self.build_active_tool_set(eligible=eligible)
+        snapshot = self.scanner.describe_tool_set(tool_set)
+        names = {info["name"] for info in snapshot}
+        return self.scanner.build_tool_description_text(snapshot, names)
