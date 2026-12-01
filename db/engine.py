@@ -21,6 +21,7 @@ from .models import (  # noqa: F401
     ToolConfig,
     chat_engine_metadata,
 )
+from .utility_repo import UtilityRepository
 
 
 class ChatEngineDB:
@@ -40,6 +41,7 @@ class ChatEngineDB:
         self.image_store = None
         self.image_quota_repo = None
         self.image_caption_repo = None
+        self.utility_repo = UtilityRepository(self.session_factory)
 
     async def initialize(self):
         """创建所有表并初始化 Repository"""

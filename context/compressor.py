@@ -123,9 +123,13 @@ class TokenBasedCompressor(BaseCompressor):
         self.token_counter = TokenEstimator()
 
     async def compress(
-        self, messages: list[dict], max_context_tokens: int = 0
+        self,
+        messages: list[dict],
+        max_context_tokens: int = 0,
+        *,
+        summary_provider=None,
     ) -> list[dict]:
-        if max_context_tokens <= 0:
+        if not messages or max_context_tokens <= 0:
             return messages  # 未知限制，跳过压缩
 
         current_tokens = self.token_counter.count_messages_tokens(messages)
@@ -153,7 +157,11 @@ class TokenBasedCompressor(BaseCompressor):
                 self.turns_to_text(old_turns), _SUMMARY_INPUT_TOKEN_CAP
             )
             if old_text.strip():
-                summary = await self._summarize(old_text)
+                summary = (
+                    await self._summarize(old_text, provider=summary_provider)
+                    if summary_provider is not None
+                    else await self._summarize(old_text)
+                )
 
                 if summary:
                     result = self._build_summary_block(summary, recent_turns)
@@ -293,10 +301,11 @@ class TokenBasedCompressor(BaseCompressor):
             )
         return "".join(lines[lo:])
 
-    async def _summarize(self, text: str) -> str | None:
+    async def _summarize(self, text: str, *, provider=None) -> str | None:
         """调用 LLM 总结对话内容"""
         try:
-            provider = self.provider_getter()
+            if provider is None and self.provider_getter:
+                provider = self.provider_getter()
             if not provider:
                 return None
 

@@ -20,7 +20,7 @@
 - `/switch <N>` 命令: 切换到指定归档会话
 - 归档时自动调用 LLM 生成话题标题（失败回退时间戳格式）
 - 群聊中仅管理员可操作，私聊无限制
-- WebUI 支持归档列表查看、详情预览、恢复和删除
+- WebUI 支持查看、恢复、删除归档，也可「复制为新对话」。复制不会切换当前对话；恢复副本或用 `/switch N` 切到副本后可以继续聊，原归档仍在。
 
 ### 环境信息感知
 - 自动在 System Prompt 前注入当前时间（上海时区 UTC+8），帮助 LLM 感知时间上下文
@@ -29,8 +29,8 @@
 - 主动回复同样注入时间信息
 
 ### 上下文管理
-- **群聊共享**: 同一群内所有人共享上下文
-- **私聊隔离**: 每个用户拥有独立上下文
+- **群聊共享**: 同一平台实例、群聊或话题共享上下文；开启框架的独立会话后按框架的实际会话隔离
+- **私聊隔离**: 每个平台实例的私聊各有独立上下文
 - **被动消息记录**: 群聊中未触发回复的消息也可记录到上下文，丰富 LLM 对群聊的感知
 - **图片处理**: 纯图片消息自动被动记录，图片转为 base64 data URL 兼容所有 Provider，支持提取引用消息中的图片
 - **引用回复上下文**: 用户消息自动附加引用消息摘要，帮助 LLM 理解对话上下文
@@ -50,7 +50,7 @@
 ### 记忆系统
 - **短期记忆**: 会话级别临时记忆，可配置最大条数和单条最大字符数
 - **长期记忆**: 持久化存储，支持向量语义检索（Embedding + 可选 Rerank），可配置返回条数、候选数和相似度阈值
-- **自动总结**: 按配置轮数自动将短期记忆总结为长期记忆，上下文压缩时联动触发
+- **自动总结**: 按配置轮数或上下文压缩结果整理短期记忆，不自动写入长期记忆
 - **置顶记忆**: 标记为 pinned 的记忆每轮必注入 System Prompt，不受语义检索过滤
 - **会话级并发锁**: 同一会话的自动总结任务串行执行，避免并发写入冲突
 - **LLM 记忆工具**: `save_memory`、`search_memory`、`update_memory`、`delete_memory`，LLM 可主动记忆和管理
@@ -60,12 +60,21 @@
   - 支持触发概率控制，按概率决定是否实际触发，避免过于频繁
   - 支持最大连续次数限制，连续主动回复达到上限后暂停直到用户再次发言
 - **N 轮触发回复**: 群聊中每收到 N 条消息（含被动消息）触发一次主动回复
-- **定时回复**: `schedule_reply` LLM Tool，支持 LLM 主动安排延迟回复（提醒、跟进等）
+- **定时提醒**：发送 `/ce_remind 15 喝水` 或「提醒我 15 分钟后 喝水」创建一次性提醒。用 `/ce_reminders` 查看、`/ce_cancel <编号>` 取消，也可在管理页的「主动回复」查看和取消。最长延迟 24 小时，每个会话最多 20 条待发提醒。提醒不要求启用自动插话。
 - **消息引用回复**: `reply_with_quote` LLM Tool，支持引用上下文中特定历史消息进行回复
 - **图片查看**: `view_image` LLM Tool，支持 LLM 主动查看历史上下文中被替换为 `[Image]` 占位符的图片；纯文本模型自动经 AstrBot「默认图片转述模型」转为文字描述
 - 主动回复支持文本清洗与分段发送
 - 区分私聊和群聊场景的主动消息后缀
 - WebUI 会话级主动回复设置控制
+
+### 会话规则与群聊摘要
+
+插件会保存收到消息时的会话来源，重启后仍可修改规则。如果同一个会话有多个平台实例或话题，请先在管理页选择来源。没有来源记录的旧会话需要先收到一条消息。
+
+- **人格和回复规则**：在「会话规则」里选人格、填写只在该会话生效的回复要求；留空继承全局默认人格。绑定人格被删除时也会回退到默认人格。
+- **免打扰**：按上海时间设置起止时间，可跨午夜。期间暂停超时回复、轮数触发和 AI 插话；正常聊天、已设提醒照常处理。
+- **群聊摘要**：在管理页的「会话规则」里开启。管理员在群里 @机器人并发送 `/ce_digest 30`，就能查看最近 30 条已记录消息的摘要。摘要分「已决定」和「待确认」，附消息 ID 和原文片段。插件只记录开启后的文字消息，最多保留最近 60 条。要记下没触发回复的消息，还需打开「被动记录群聊消息」。关闭群聊摘要或清空对应的新会话上下文会删除这些记录；清理旧会话不会影响当前来源的摘要。摘要由当前会话的聊天模型生成，不调用工具。
+- **提醒权限与重启**：群聊中需 @机器人，由 AstrBot 识别为管理员的用户创建、查看和取消。提醒发回原平台实例及会话，不支持以命令指定其他群或用户。重启后会处理仍处于待发状态且逾期不超过 1 小时的提醒；发送结果不明时不会重发。QQ 官方适配器不使用这条推送路径。历史消息或模型推断不能代替用户确认创建提醒。
 
 ### 命令执行
 - LLM 可通过自然语言调用其他插件注册的命令
@@ -78,7 +87,7 @@
 ### 画图
 - LLM 工具 `generate_image`：根据文本描述生成图片并发送到聊天
 - LLM 工具 `edit_image`：基于参考图二次创作（图生图），通过 `message_id` 指定上下文中的参考图，支持多图融合；`message_id="last"` 可引用本会话最近的参考图（生成图或刚获取的头像，连续获取的多个头像自动合并做多图融合），编辑结果自动成为新的「最近图」
-- LLM 工具 `get_avatar`：获取 Bot 自己 / 当前发送者 / @ 用户 / 指定用户 ID 的头像，存为本会话最近参考图并**注入当轮 LLM 上下文**（视觉模型当轮即可描述头像，纯文本模型回退图片转述模型），可直接交给 `edit_image(message_id="last")` 二创（如「把 Bot 的头像改成赛博朋克风格」）或 `view_image(message_id="last")` 回看；`send_to_chat=true` 时额外发送原始头像；头像地址由受信平台来源生成，下载经超时 / 大小 / 重定向 / MIME / 魔数 / 传输完整性（流式分块读取、Content-Length 一致、JPEG EOI、PIL 全量解码，失败自动重试一次）校验，按「平台实例 + 用户 ID」做 TTL 缓存；获取头像不消耗绘图配额；第一阶段支持 QQ OneBot v11（NapCat 等，经 QQ 头像服务）与 Telegram（用户头像经 Bot API，Bot 自身头像因 API 能力限制明确报错），不支持的平台返回明确错误
+- LLM 工具 `get_avatar`：获取 Bot 自己 / 当前发送者 / @ 用户 / 指定用户 ID / 当前群聊的头像，存为本会话最近参考图并**注入当轮 LLM 上下文**（视觉模型当轮即可描述头像，纯文本模型回退图片转述模型），可直接交给 `edit_image(message_id="last")` 二创（如「把 Bot 的头像改成赛博朋克风格」）或 `view_image(message_id="last")` 回看；`send_to_chat=true` 时额外发送原始头像；头像地址由受信平台来源生成，下载经超时 / 大小 / 重定向 / MIME / 魔数 / 传输完整性（流式分块读取、Content-Length 一致、JPEG EOI、PIL 全量解码，失败自动重试一次）校验，按「平台实例 + 用户或群聊类型 + 目标 ID」做 TTL 缓存；获取头像沿用图片工具权限，但不消耗绘图配额。支持 QQ OneBot v11（NapCat 等）和 Telegram；Telegram Bot 自身头像及其他不支持的目标会返回明确错误。群聊中可直接说「发一下本群头像」或「描述一下本群头像」；`target="group"` 仅获取当前群聊，不接受指定群号，私聊不可用
 - 用户自定义配置 OpenAI 兼容的 API 地址、Key 和模型（默认 `gpt-image-2`）
 - 可配置图片尺寸（`1024x1024` / `1024x1536` / `1536x1024` / `auto`）和质量（`auto` / `low` / `medium` / `high`）
 - 生成的图片经工具调用通道直接发送给用户，不注入 LLM 上下文（省 Token）
@@ -121,29 +130,21 @@
 - 支持清理句尾多余字符，可自定义正则
 
 ### WebUI 管理面板
-- **AstrBot 插件 Pages**: 嵌入式管理面板，通过 Dashboard 访问
-- **访问入口**: AstrBot Dashboard → 插件 → astrbot_plugin_chat_engine → 打开页面「Chat Engine 管理面板」
-- **认证与权限**: 认证与访问控制由 Dashboard 承担，无需独立端口与密码配置
-- **功能范围**:
-  - 人格管理 (CRUD)
-  - 会话管理 (查看、删除)
-  - 归档管理 (查看归档列表、预览上下文、恢复、删除)
-  - LLM 预览（查看发送给 LLM 的完整上下文、System Prompt、工具列表和 Token 估算）
-  - 压缩配置
-  - 用户标识格式配置
-  - 工具管理
-  - 记忆管理（查看、搜索）
-  - 图片配额管理（查看今日用量、手动重置）
-  - 主动回复会话设置
-- **主题支持**: 浅色/深色主题，跟随 Dashboard 主题切换
-- **系统要求**: 需要 AstrBot >= 4.27.0
+- **访问入口**：AstrBot Dashboard → 插件 → astrbot_plugin_chat_engine → 打开「Chat Engine 管理面板」。认证沿用 Dashboard，无需单独启动服务或设置密码。
+- **会话**：默认打开会话列表。可按平台或会话 ID 跨页搜索，也可筛选群聊和私聊。切换到「主动回复会话」可找到已登记但没有聊天记录的会话。
+- **历史消息**：「上下文」和归档详情默认显示最近 40 条，可翻到更早的消息。图片先显示缩略图，点开才加载原图；只有外链的图片点开后直接加载。查看图片不会改动已保存的原图。
+- **排障**：「回复诊断」显示消息是否触发聊天、被合并或被钩子拦截，以及模型尝试和回退、耗时、输入中用到的记忆。点「查看记忆」可定位并编辑、取消置顶或删除。诊断只保留近期处理记录，不记录正文和提示词，重启后清空。「模型输入」展示经过模型处理规则裁剪的历史预览，媒体以占位符展示，不包含当轮输入、实时检索和钩子改动。未建立聊天记录的会话可从列表上方切换到「回复诊断与规则」。
+- **直接管理**：归档支持查看、复制、恢复和删除；短期／长期记忆支持搜索、添加和编辑，长期记忆可置顶；可以按具体会话来源启停主动回复规则。清空、删除、恢复及重置均会确认，不用先勾选条目。
+- **全局管理**：顶部可切换人格、工具、图片配额和设置。设置可按分组或关键词筛选，切换页面保留草稿。有改动时，底部显示待保存条数。点「预览并保存」核对改动，再确认保存。
+- **布局与主题**：宽屏并排显示列表和详情，窄屏可在两者之间返回切换。浅色／深色跟随 Dashboard。
+- **系统要求**：AstrBot >= 4.29.1。
 
 ## 安装
 
 1. 将 `astrbot_plugin_chat_engine` 文件夹放入 AstrBot 的 `data/plugins/` 目录
 2. 安装依赖:
    ```bash
-   pip install sqlalchemy aiosqlite aiohttp
+   pip install -r requirements.txt
    ```
 3. 在 AstrBot 管理面板中启用插件
 4. 配置插件参数
@@ -156,7 +157,7 @@
 | `max_turns` | `50` | 最大保留轮数 (轮数模式) |
 | `token_threshold_ratio` | `0.8` | Token 触发阈值比例 |
 | `keep_recent_turns` | `5` | 压缩后保留轮数 |
-| `fallback_max_context_tokens` | `128000` | 模型最大上下文 Token，自动从 Provider 获取，通常无需手动修改 |
+| `fallback_max_context_tokens` | `128000` | 模型和框架都未指定上下文上限时的备用值 |
 | `user_id_format` | `{{user}{NAME}({ID})}说：` | 用户标识格式 |
 | `require_at_in_group` | `true` | 群聊是否需要 @Bot |
 | `enable_tool_calls` | `true` | 启用原生 Function Calling |
@@ -241,8 +242,9 @@ astrbot_plugin_chat_engine/
 │   └── manager.py             # 消息缓冲 / 计时器触发 / 合并处理
 ├── image_gen/                # 画图
 │   └── client.py             # OpenAI 兼容文生图 HTTP 客户端 (api_base 自动补全 /v1)
-├── proactive/                 # 主动回复
-│   └── manager.py             # 超时发言 / N 轮触发 / 定时回复 / 消息清洗分段
+├── proactive/                 # 主动回复与提醒
+│   ├── manager.py             # 自动插话与免打扰
+│   └── reminders.py           # 持久提醒投递
 ├── persona/                   # 人格管理
 │   └── manager.py             # CRUD + 活跃人格
 ├── tools/                     # 工具扫描与管理
@@ -284,7 +286,7 @@ astrbot_plugin_chat_engine/
 - **上海时区时间**: 全局统一使用上海时区 (UTC+8) 记录所有时间戳，替代原有的 UTC 时间，确保时间信息对中文用户友好
 - **消息抖动 (Debounce)**: 群聊中用户快速连发消息时，自动缓冲并合并为一次 LLM 调用；支持可配置的等待窗口、最大缓冲消息数、适用范围和合并模式；会话级 flush 锁保护防止并发冲突；WebUI 热重载支持
 - **画图工具**: LLM 可通过 `generate_image` 工具调用 OpenAI 兼容 API（`POST /v1/images/generations`）生成图片，或通过 `edit_image` 工具基于参考图二次创作（`POST /v1/images/edits`，multipart/form-data，支持多图融合）；参考图通过 `message_id` 经 `_get_image_urls_for_message` 加载（优先从原始 `event` 提取未经 sanitize 的完整图片，回退到 `_resolve_message_image_urls` 查询内存上下文与数据库，解决纯文本 Provider 下当前消息图片被剥离后找不到的问题）；`message_id="last"` 引用本会话最近参考图（`_last_ref_images` 按会话缓存 `image_ref` 列表，生成 / 编辑成功后替换，`get_avatar` 成功后追加并去重、上限 4 张），生成 / 编辑成功后自动更新为新的「最近图」；用户自定义 API 地址 / Key / 模型（默认 `gpt-image-2`）；API 地址自动补全 `/v1` 后缀；响应兼容 `b64_json`（gpt-image 系列）与 `url`（DALL·E 系列）两种格式；图片字节经 `Image.fromBytes` 构造组件，通过 `_tool_call_ctx.pending_sends` 投递（与 `execute_command` 同通道），兼容正常消息流与抖动消息流两条发送路径；图片不注入 LLM 上下文，节省 Token
-- **头像获取（get_avatar）**: 目标解析（`resolve_avatar_target`）区分 Bot（`get_self_id`）、发送者、@ 组件提取（`extract_at_targets`，排除 @全体并去重）与指定 ID，多个 @ 对象时拒绝猜测并要求模型显式传 `user_id`；平台路由（`fetch_avatar`）按事件所属适配器分发——aiocqhttp 走 QQ 官方头像服务 `q1.qlogo.cn`，Telegram 经 Bot API `getUserProfilePhotos` + `getFile`（Bot 自身头像因 API 无此能力明确报错），其余平台返回「不支持」；下载（`download_image`）限制超时 15s / 大小 10MB / 重定向 5 次，Content-Type 明确非图片即拒绝，最终以魔数识别真实 MIME（JPEG/PNG/GIF/WebP/BMP），不标记为固定 PNG；图片以真实 MIME 构造 data URL 存入既有 ImageStore（sha256 去重），`merge_ref` 以 append 模式登记为会话最近参考图（失败不改写原引用），缓存 `AvatarCache` 以「平台实例 ID + 用户 ID」为键、TTL 6h、容量 500；`send_to_chat=true` 时原始头像经 `pending_sends` 投递；头像获取只做权限检查（`_check_image_tool_allowed`）不扣绘图配额，后续 `edit_image` 仍走完整权限 + 配额逻辑
+- **头像获取（get_avatar）**: 目标解析（`resolve_avatar_target`）区分 Bot（`get_self_id`）、发送者、@ 组件提取（`extract_at_targets`，排除 @全体并去重）与指定 ID，多个 @ 对象时拒绝猜测并要求模型显式传 `user_id`；群聊头像通过 `get_group_id` 定位当前群；平台路由（`fetch_avatar`）按事件所属适配器分发——QQ OneBot 用户头像走 `q1.qlogo.cn`，群头像走 `p.qlogo.cn`；Telegram 通过 Bot API `getUserProfilePhotos`（用户）或 `getChat`（群聊，话题取所属群的头像）取得照片 ID，再经 `getFile` 下载（不支持 Telegram Bot 自身头像）；其余平台返回「不支持」；下载（`download_image`）限制超时 15s / 大小 10MB / 重定向 5 次，Content-Type 明确非图片即拒绝，最终以魔数识别真实 MIME（JPEG/PNG/GIF/WebP/BMP），不标记为固定 PNG；图片以真实 MIME 构造 data URL 存入既有 ImageStore（sha256 去重），`merge_ref` 以 append 模式登记为会话最近参考图（失败不改写原引用），缓存 `AvatarCache` 以「平台实例 ID + 用户或群聊类型 + 目标 ID」为键、TTL 6h、容量 500；`send_to_chat=true` 时原始头像经 `pending_sends` 投递；头像获取只做权限检查（`_check_image_tool_allowed`）不扣绘图配额，后续 `edit_image` 仍走完整权限 + 配额逻辑
 - **画图权限与配额**: `generate_image` / `edit_image` 入口接入 `_check_image_tool_access`（先 `_check_image_tool_allowed` 权限检查再预扣配额，`get_avatar` 复用权限检查、不参与配额），管理员直接放行，普通用户在 `image_gen_admin_only` 关闭时受每日配额约束；新增 `CEImageQuota` 模型与 `ImageQuotaRepository`，采用 `UPDATE ... SET used = used + 1` 原子计数 + 并发插入重试，按 `image_gen_quota_dimension`（`user` / `session`）确定计数键，跨日自然重置；配额回退策略区分错误类型——`ImageGenError` 业务错误不退还（防恶意试探），网络 / 超时异常退还配额；`edit_image` 的权限检查置于图片 URL 解析之后，避免解析失败时白扣配额；WebUI「图片配额」管理页支持查看今日用量与手动重置
 
 ## 兼容性

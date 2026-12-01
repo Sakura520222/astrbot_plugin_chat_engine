@@ -29,10 +29,10 @@
         "hint": "LLM 总结压缩后，保留最近多少轮原始对话。"
     },
     "fallback_max_context_tokens": {
-        "description": "模型最大上下文 Token (自动检测)",
+        "description": "模型最大上下文 Token 备用值",
         "type": "int",
         "default": 128000,
-        "hint": "自动从 LLM Provider 获取并填入，通常无需手动修改。"
+        "hint": "模型和框架都未指定上限时使用此值。"
     },
     "user_id_format": {
         "description": "用户标识格式 (群聊)",
@@ -192,7 +192,7 @@
         "description": "长期记忆最大条数",
         "type": "int",
         "default": 200,
-        "hint": "长期记忆最多保留多少条。超出时通过自动总结清理。"
+        "hint": "每个会话可保存的长期记忆条数，达到上限后需先删掉旧条目。"
     },
     "long_term_retrieval_top_k": {
         "description": "长期记忆检索返回条数",
@@ -240,7 +240,7 @@
         "description": "启用主动回复",
         "type": "bool",
         "default": false,
-        "hint": "开启后，支持 LLM 定时回复、超时主动发言、N 轮触发回复等功能。"
+        "hint": "开启后，允许超时主动发言、按消息条数触发和 AI 判断插话。手动设置的提醒不受此开关影响。"
     },
     "proactive_timeout_minutes": {
         "description": "超时主动发言分钟数",

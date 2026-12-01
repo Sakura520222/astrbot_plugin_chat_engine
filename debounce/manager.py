@@ -68,6 +68,9 @@ class MessageDebouncer:
     # 公共接口
     # ------------------------------------------------------------------
 
+    def has_pending(self, key: str) -> bool:
+        return bool(self._buffers.get(key))
+
     def should_debounce(self, is_group: bool) -> bool:
         """判断当前消息是否应进入抖动缓冲。"""
         if not cfg_bool(self.config, "enable_message_debounce", False):
@@ -161,6 +164,14 @@ class MessageDebouncer:
         if messages:
             logger.info(f"[Debounce] 强制刷新: {session_key}, {len(messages)} 条消息")
             await self._invoke_process_fn(session_key, messages)
+
+    async def discard_session(self, key: str) -> None:
+        """Discard queued messages when the conversation is explicitly reset."""
+        async with self._get_flush_lock(key):
+            self._buffers.pop(key, None)
+            if task := self._timers.pop(key, None):
+                task.cancel()
+        self._cleanup_lock(key)
 
     async def flush_all(self) -> None:
         """刷新所有缓冲消息。"""

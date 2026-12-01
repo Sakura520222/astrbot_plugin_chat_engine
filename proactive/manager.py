@@ -3,13 +3,15 @@
 import asyncio
 import json
 import random
-import uuid
-from collections.abc import Callable
+import re
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from pathlib import Path
 
 from astrbot.api import logger
 
+from ..context.diagnostics import ReplyDiagnostics
+from ..context.semantics import GROUP_MESSAGE_HEADER_GUIDANCE
 from ..utils import SHANGHAI_TZ as _SHANGHAI_TZ
 from ..utils import format_current_time
 from ..utils import shanghai_now_iso as _shanghai_now_iso
@@ -26,37 +28,49 @@ Guidelines:
 - Reference something specific from context or memory if relevant
 - Don't be pushy or annoying
 - Match the tone of your persona
-- Output ONLY the message text, nothing else
 - Do NOT mention that this is a proactive/system-triggered message
 """
 
-PROACTIVE_SYSTEM_SUFFIX_GROUP = """
+_GROUP_ADDRESSEE_GUIDANCE = (
+    f"{GROUP_MESSAGE_HEADER_GUIDANCE}\n\n"
+    "Use the trusted message headers to identify who is being addressed. "
+    "A request directed only at other members is group context, not a request to you. "
+    "If the same sender clearly follows up on that request without repeating the @, "
+    "keep the same addressee unless the sender redirects the request. "
+    "Never answer on the addressee's behalf or speak as them. "
+    "Only chime in if you have something relevant to add in your own role."
+)
+
+PROACTIVE_SYSTEM_SUFFIX_GROUP = f"""
 
 You are proactively sending a message in a GROUP chat. This is NOT a response to anyone's message.
 Based on the conversation history, memories, and trigger reason, generate a natural, brief message.
+
+{_GROUP_ADDRESSEE_GUIDANCE}
 
 Guidelines:
 - Keep it to 1-3 short sentences — be more concise than in private chat
 - Be casual and natural
 - Be considerate: you are speaking in front of many people, avoid flooding the chat
 - Only speak up when you genuinely have something relevant or interesting to say
-- If the trigger reason is weak or you have nothing meaningful to add, output a single empty line to abort
 - Reference something specific from recent group conversation if relevant
 - Don't be pushy or annoying — silence is better than noise in a group
 - Match the tone of your persona
-- Output ONLY the message text, nothing else
 - Do NOT mention that this is a proactive/system-triggered message
 """
 
-AI_JUDGE_SYSTEM_PROMPT = """You are a "should-I-chime-in" decider in a GROUP chat. Your task is to decide whether the bot (you) should proactively send a message to chime in, based on the recent group conversation only.
+AI_JUDGE_SYSTEM_PROMPT = f"""You are a "should-I-chime-in" decider in a GROUP chat. Your task is to decide whether the bot (you) should proactively send a message to chime in, based on the recent group conversation only.
+
+{_GROUP_ADDRESSEE_GUIDANCE}
 
 Answer YES when:
 - Someone is directly asking you a question or @-mentioning you (and you haven't answered yet)
 - The topic is exactly your expertise and you can add real value
 - There is a natural opening to continue a joke, topic, or emotional resonance
-- The conversation has stalled and someone seems to be waiting for a reply
+- The conversation has stalled and you can give a helpful reply in your own role
 
 Answer NO when:
+- The only reason to speak is a request addressed to someone else or a follow-up to that request
 - The topic is unrelated to you; chiming in would feel abrupt or intrusive
 - People are actively chatting and don't need you
 - You have nothing genuinely valuable or interesting to add
@@ -64,25 +78,72 @@ Answer NO when:
 
 Output ONLY "YES" or "NO" — nothing else."""
 
-AI_JUDGE_PROACTIVE_SUFFIX = """
+_PROACTIVE_OUTPUT_FORMAT = """
 
-You are proactively sending a message in a GROUP chat. This is NOT a response to anyone's message.
-A separate judgment step has ALREADY decided you should chime in here. Do NOT second-guess that
-decision, and do NOT output an empty line to abort — generate the message directly.
-
-Guidelines:
-- Keep it to 1-3 short sentences — be concise
-- Be casual and natural
-- Reference something specific from recent group conversation
-- Match the tone of your persona
-- You MUST output a concrete message (not empty): the decision to speak has already been made
-- Output ONLY the message text, nothing else
-- Do NOT mention that this is a proactive/system-triggered message
+Return exactly one JSON object with one key, "message". Do not add any other keys.
+- To speak, return {"message": "the exact words the chat should see"}.
+- If there is nothing useful to say, return {"message": null} and nothing else.
+Never include private thoughts, reasoning, a trigger explanation, or a note saying you
+will stay silent. Keep those out of the message as well as outside the JSON.
 """
+
+_PRIVATE_PROACTIVE_NOTE = re.compile(
+    r"</?(?:think|thinking|analysis|reasoning)\b"
+    r"|(?:^|[\r\n(（\[【])[^\S\r\n]*(?:"
+    r"(?:判断|分析|推理|思考(?:过程)?|内心(?:活动|独白)|reasoning|analysis|decision)[^\S\r\n]*[:：]"
+    r"|(?:决定|选择)\s*(?:保持(?:安静|沉默|静默)|不(?:主动)?(?:回复|发言|插话)|沉默|静默))",
+    re.IGNORECASE,
+)
+
+# 单次 LLM 调用预算（秒）：HTTP 生产守卫，超时即放弃该候选（单发不重试）
+_PROACTIVE_LLM_TIMEOUT = 120.0
+
+
+def _parse_proactive_message(completion: str | None) -> str:
+    """Extract a chat message from the expected envelope, or keep silent."""
+    if not isinstance(completion, str):
+        return ""
+    raw = completion.strip()
+    if raw.startswith("```") and raw.endswith("\n```"):
+        fence, _, body = raw.partition("\n")
+        if fence.strip().lower() in ("```", "```json"):
+            raw = body.removesuffix("```")
+    try:
+        # Keep all pairs so duplicate message keys cannot override a null decision.
+        pairs = json.loads(raw, object_pairs_hook=tuple)
+    except (ValueError, RecursionError):
+        return ""
+    if not isinstance(pairs, tuple) or len(pairs) != 1:
+        return ""
+    key, message = pairs[0]
+    if key != "message" or not isinstance(message, str):
+        return ""
+    text = message.strip()
+    if _PRIVATE_PROACTIVE_NOTE.search(text) or text.strip(
+        " \t\r\n()（）[]【】.。!"
+    ).lower() in {
+        "no_reply",
+        "保持安静",
+        "保持沉默",
+        "不回复",
+        "不发言",
+        "不插话",
+    }:
+        return ""
+    return text
 
 
 class ProactiveManager:
-    """主动回复管理器 — 协调定时任务、超时监控和轮数触发。"""
+    """主动回复管理器 — 协调定时任务、超时监控和轮数触发。
+
+    并发约定:
+    - 每个会话同一时刻至多一个自动主动回复任务（_auto_tasks 仲裁），
+      判断窗口/冷却唤醒/超时/轮数触发共用该槽位，冲突时保留计数放弃本次触发
+    - in-flight 仲裁仅用于派发前的短检查；生成期间不持有执行权，
+      期间到达的每条用户消息递增通知代际（notification generation），
+      使在途生成在下一次发送守卫处失效——普通回合始终优先于主动消息
+    - 计数与冷却一律回执制：只有消息真正交到平台手里才累加/冷却/重置
+    """
 
     def __init__(
         self,
@@ -95,11 +156,34 @@ class ProactiveManager:
         memory_mgr=None,
         clean_fn: Callable[[str], str] | None = None,
         split_fn: Callable[[str], list[str]] | None = None,
+        quiet_hours=None,
+        scoped_provider_getter=None,
+        candidates_getter: Callable[[str], list] | None = None,
+        context_prefix: Callable[[str], str] | None = None,
+        diagnostics: ReplyDiagnostics | None = None,
+        require_key_is_umo: bool = False,
+        busy_check: Callable[[str], bool] | None = None,
+        send_chain: Callable[[str, list], Awaitable[bool]] | None = None,
     ):
         self.config = config
         self.data_dir = data_dir
         self._context = context
         self._provider_getter = provider_getter
+        self._scoped_provider_getter = scoped_provider_getter
+        # 候选 Provider 列表（sync umo -> list）：生成失败逐个回退
+        self._candidates_getter = candidates_getter
+        # 会话上下文前缀（sync session_key -> str，如群信息缓存），注入 system prompt
+        self._context_prefix = context_prefix
+        self._diagnostics = diagnostics
+        # exact 模式（生产）：注册键 == 会话记录的 umo 才允许自动触发，
+        # 旧注册表条目保留但不自动启用/发送；默认关闭以兼容既有单测桩
+        self._require_key_is_umo = require_key_is_umo
+        # 派发前忙碌检查（sync session_key -> bool，如防抖缓冲仍有待处理消息）
+        self._busy_check = busy_check
+        # 共享发送通道（async (umo, components) -> bool）：与主发送路径同一传输；
+        # 未提供时回退 StarContext.send_message
+        self._send_chain_fn = send_chain
+        self._quiet_hours = quiet_hours
         self._persona_mgr = persona_mgr
         self._context_mgr = context_mgr
         self._memory_mgr = memory_mgr
@@ -113,12 +197,18 @@ class ProactiveManager:
         #   last_message_at, consecutive_proactive_count}}
         self._sessions: dict[str, dict] = {}
 
-        self._scheduled_tasks: dict[str, asyncio.Task] = {}
         self._cooldown_wakeup_tasks: dict[str, asyncio.Task] = {}
         self._judge_window_tasks: dict[str, asyncio.Task] = {}
+        self._auto_tasks: dict[str, asyncio.Task] = {}
         self._monitor_task: asyncio.Task | None = None
         self._running = False
-        self._registry_dirty = False  # 脏标记：数据已变更但尚未写入磁盘
+        self._closed = False
+        self._registry_dirty = False
+        self._registry_revision = 0
+        self._registry_lock = asyncio.Lock()
+        self._settings_lock = asyncio.Lock()
+        # 通知代际：每条新用户消息递增，使生成中的主动回复失效（运行期状态，不持久化）
+        self._notification_generations: dict[str, int] = {}
 
     # 配置读取辅助
 
@@ -128,11 +218,88 @@ class ProactiveManager:
     def _cfg_bool(self, key: str, default: bool) -> bool:
         return cfg_bool(self.config, key, default)
 
+    # 诊断辅助（尽力而为，绝不影响发送路径）
+
+    def _begin_trace(self, session_key: str, umo: str) -> dict | None:
+        if self._diagnostics is None:
+            return None
+        try:
+            return self._diagnostics.begin(session_key, umo, "")
+        except Exception:
+            return None
+
+    def _note(self, row: dict | None, status: str) -> None:
+        if row is None:
+            return
+        try:
+            ReplyDiagnostics.note(row, status)
+        except Exception:
+            pass
+
+    # 通知代际（普通回合使在途主动生成失效）
+
+    def _bump_notification_generation(self, session_key: str) -> None:
+        self._notification_generations[session_key] = (
+            self._notification_generations.get(session_key, 0) + 1
+        )
+
+    def _notification_generation_start(self, session_key: str) -> int:
+        return self._notification_generations.get(session_key, 0)
+
+    def _notification_invalid(self, session_key: str, gen: int) -> bool:
+        return self._notification_generations.get(session_key, 0) != gen
+
+    # 自动任务派发（每会话唯一）
+
+    def _spawn_auto(self, session_key: str, coro) -> bool:
+        """启动会话唯一的自动主动回复任务。
+
+        Returns:
+            是否成功占用槽位。False 表示已有自动任务在跑或已关闭，
+            调用方必须保留累计计数（不得预先清零），等下次触发。
+        """
+        if self._closed:
+            coro.close()
+            return False
+        existing = self._auto_tasks.get(session_key)
+        if existing is not None and not existing.done():
+            coro.close()
+            return False
+
+        def _done(task: asyncio.Task) -> None:
+            if self._auto_tasks.get(session_key) is task:
+                self._auto_tasks.pop(session_key, None)
+
+        task = asyncio.create_task(coro)
+        self._auto_tasks[session_key] = task
+        task.add_done_callback(_done)
+        return True
+
+    def _auto_trigger_allowed(self, session_key: str, session: dict) -> bool:
+        """自动触发前的注册键校验。
+
+        exact 模式（生产）下仅当注册键 == 会话记录的 umo（即调用方按当前
+        canonical 键注册）才允许自动触发；旧注册表条目原样保留（不删除、
+        WebUI 仍可见），但绝不自动启用或发送。
+        """
+        if not self._require_key_is_umo:
+            return True
+        return session_key == session.get("umo", "")
+
+    def _is_group_session(self, session_key: str, umo: str | None = None) -> bool:
+        """群聊判定：优先按 canonical UMO 的消息类型段，FriendMessage
+        （私聊）绝不算群聊；非 UMO 形态的键退回 :private: 标记。"""
+        source = umo or session_key
+        kind = source.split(":", 2)[1:2]
+        if kind in (["GroupMessage"], ["FriendMessage"], ["OtherMessage"]):
+            return kind == ["GroupMessage"]
+        return ":private:" not in session_key
+
     # 初始化与持久化
 
     async def initialize(self):
         """加载会话注册表，启动后台监控。"""
-        self._load_registry()
+        await asyncio.to_thread(self._load_registry)
         if self._cfg_bool("enable_proactive", False):
             self._running = True
             self._monitor_task = asyncio.create_task(self._timeout_monitor())
@@ -141,25 +308,43 @@ class ProactiveManager:
             logger.info("[Proactive] 主动回复未启用")
 
     def _load_registry(self):
-        if not self._registry_path.exists():
+        try:
+            loaded = json.loads(self._registry_path.read_text("utf-8"))
+        except FileNotFoundError:
             return
-        try:
-            text = self._registry_path.read_text("utf-8")
-            self._sessions = json.loads(text)
-        except Exception as e:
-            logger.warning(f"[Proactive] 加载注册表失败: {e}")
-            self._sessions = {}
+        except (OSError, ValueError):
+            logger.exception("[Proactive] Could not read the session registry")
+            return
+        if isinstance(loaded, dict):
+            self._sessions = {
+                key: entry for key, entry in loaded.items() if isinstance(entry, dict)
+            }
 
-    async def _save_registry(self):
-        try:
+    def _write_registry(self, text: str) -> None:
+        temp = self._registry_path.with_suffix(".tmp")
+        temp.write_text(text, "utf-8")
+        temp.replace(self._registry_path)
+
+    async def _save_registry(self) -> bool:
+        async with self._registry_lock:
+            revision = self._registry_revision
             text = json.dumps(self._sessions, ensure_ascii=False, indent=2)
-            await asyncio.to_thread(self._registry_path.write_text, text, "utf-8")
-            self._registry_dirty = False
-        except Exception as e:
-            logger.error(f"[Proactive] 保存注册表失败: {e}")
+            task = asyncio.create_task(asyncio.to_thread(self._write_registry, text))
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                # Keep the writer serialized until the filesystem operation finishes.
+                await asyncio.gather(task, return_exceptions=True)
+                raise
+            except OSError:
+                self._registry_dirty = True
+                logger.exception("[Proactive] Could not persist the session registry")
+                return False
+            self._registry_dirty = self._registry_revision != revision
+            return True
 
     def _mark_dirty(self):
-        """标记注册表为脏，将在下次定期保存时写入磁盘。"""
+        self._registry_revision += 1
         self._registry_dirty = True
 
     async def _flush_registry(self):
@@ -188,17 +373,32 @@ class ProactiveManager:
     # 会话管理
 
     async def register_session(self, session_key: str, umo: str):
-        """注册/更新会话（每次收到消息时调用）。"""
+        """注册/更新会话（每次收到消息时调用）。
+
+        注册表以调用方提供的 canonical key 为准，管理器不做任何键变换。
+        """
         self._get_or_create_session(session_key, umo)
         self._sessions[session_key]["last_message_at"] = _shanghai_now_iso()
         self._mark_dirty()
 
-    async def on_message(self, session_key: str, is_active: bool = False):
-        """收到消息时调用：更新时间戳 + 重置连续主动计数 + 检查 AI 判断/轮数触发。
+    async def on_message(
+        self, session_key: str, is_active: bool = False, *, observed: bool = False
+    ):
+        """收到消息时调用：更新活动时间戳 + 重置连续主动计数 + 递增通知代际
+        + 检查 AI 判断/轮数触发。
+
+        活动与触发分开表达：
+        - 活动（时间戳刷新、连续主动计数清零、通知代际递增）对一切消息生效；
+        - 触发（AI 判断/轮数计数）只对未触发普通回复的消息计数。
 
         Args:
-            is_active: True 表示 @bot 的主动消息（会触发 debounce 回复），
-                AI 判断不应计数（避免与主动回复冲突）；False 表示被动闲聊消息。
+            is_active: True 表示触发一次普通回复的消息（@bot/私聊，走 debounce
+                或直连回复），AI 判断不应计数（避免与主动回复冲突）。
+            observed: True 表示已记录到上下文的被动旁观群聊发言（未触发回复），
+                判断计数委托 on_observed_message。生产推荐分开调用：
+                被动记录前先 on_message(key, observed=False)（活动/代际/轮数，
+                不受记录锁阻塞），实际持久化后再调 on_observed_message(key)
+                （仅判断计数），避免重复通知。
         """
         session = self._sessions.get(session_key)
         if not session:
@@ -211,17 +411,16 @@ class ProactiveManager:
             session["consecutive_proactive_count"] = 0
             self._mark_dirty()
 
-        is_group = ":private:" not in session_key
+        # 新用户消息使在途的自动主动回复失效（普通回合优先于生成中的主动消息）
+        self._bump_notification_generation(session_key)
 
-        # AI 判断触发 — 仅群聊 + 仅被动消息
-        # （@bot 主动消息会走 debounce 生成回复，AI 判断再触发会冲突/重复，故跳过）
-        if is_group and not is_active and session.get("ai_judge_enabled"):
-            interval = self._cfg_int("proactive_ai_judge_interval", 5)
-            if interval > 0:
-                session["ai_judge_count"] = session.get("ai_judge_count", 0) + 1
-                self._mark_dirty()
-                # 不立即判断：重置判断窗口，等消息消停后一次性判断（避免连发中途触发）
-                self._schedule_judge_window(session_key)
+        is_group = self._is_group_session(session_key, session.get("umo", ""))
+
+        # AI 判断触发 — 兼容路径：observed=True 委托 on_observed_message
+        # （仅累计判断计数；活动/代际/轮数仍由本方法的其余部分处理，
+        # 与调用方直接分别调用两种入口的效果一致）
+        if is_group and observed and not is_active:
+            await self.on_observed_message(session_key)
 
         # 轮数触发 — 仅群聊（私聊每条都触发回复，无需轮数触发）
         if is_group and session.get("round_enabled"):
@@ -229,15 +428,48 @@ class ProactiveManager:
             if interval > 0:
                 session["round_count"] = session.get("round_count", 0) + 1
                 if session["round_count"] >= interval:
-                    session["round_count"] = 0
-                    # 即时写入：确保 round_count 重置在 spawn 任务前持久化，
-                    # 防止进程崩溃后重复触发
-                    await self._save_registry()
                     reason = f"已收到 {interval} 条消息，触发轮数主动回复"
-                    asyncio.create_task(self._send_proactive(session_key, reason))
+                    if not self._spawn_auto(
+                        session_key,
+                        self._auto_round_trigger(
+                            session_key,
+                            reason,
+                            self._notification_generation_start(session_key),
+                        ),
+                    ):
+                        # 已有自动任务在跑：保留累计计数，等下次消息重新触发
+                        self._mark_dirty()
+                        return
                     return
 
         self._mark_dirty()
+
+    async def on_observed_message(self, session_key: str):
+        """被动旁观消息已实际持久化后的通知：仅累计 AI 判断计数。
+
+        与 on_message 分离的原因：被动记录在 context 会话锁内完成，而主动
+        发送的投递段同样持有该锁——锁内/锁后才做活动通知，代际失效会被
+        发送方阻塞到投递完成。活动类通知（时间戳、连续计数清零、通知代际
+        递增、轮数计数）由调用方在被动记录前经 on_message(key, observed=False)
+        提前完成；本方法只做触发类计数（判断窗口），不重复通知。
+
+        Args:
+            session_key: 调用方提供的 canonical 会话键。
+        """
+        session = self._sessions.get(session_key)
+        if not session:
+            return
+        if not self._is_group_session(session_key, session.get("umo", "")):
+            return
+        if not session.get("ai_judge_enabled"):
+            return
+        interval = self._cfg_int("proactive_ai_judge_interval", 5)
+        if interval <= 0:
+            return
+        session["ai_judge_count"] = session.get("ai_judge_count", 0) + 1
+        self._mark_dirty()
+        # 不立即判断：重置判断窗口，等消息消停后一次性判断（避免连发中途触发）
+        self._schedule_judge_window(session_key)
 
     async def reset_round_count(self, session_key: str):
         """机器人回复后重置轮数计数器，使计数仅从上一次回复开始。"""
@@ -248,58 +480,62 @@ class ProactiveManager:
             session["round_count"] = 0
             self._mark_dirty()
 
-    # 定时任务工具 (LLM Tool)
+    async def reset_session_activity(self, session_key: str):
+        """会话重置（/new、/switch、/clear 等）时调用：使在途主动回复失效并清零触发状态。
 
-    async def schedule_reply(
-        self,
-        session_key: str,
-        delay_minutes: int,
-        reason: str,
-    ) -> str:
-        """LLM 工具调用：安排一个延迟的主动回复。"""
-        if not self._running:
-            return "Proactive replies are not enabled."
-
+        - 递增通知代际：生成中的自动任务在下一次发送守卫处丢弃
+        - 取消该会话的定时器与自动任务；cancel 后不等待——发送路径可能
+          持有 context 会话锁，在重置方锁内等待会把彼此串行化甚至死锁，
+          任务靠自身的守卫与清理收尾
+        - 清零触发计数与冷却；保留 timeout/round/ai_judge 开关
+        """
         session = self._sessions.get(session_key)
-        if not session or not session.get("umo"):
-            return "Session not registered. Cannot schedule reply."
-
-        delay_minutes = max(1, min(delay_minutes, 1440))  # 1 min ~ 24h
-        task_id = f"schedule_{uuid.uuid4().hex[:8]}"
-
-        async def _fire():
-            await asyncio.sleep(delay_minutes * 60)
-            self._scheduled_tasks.pop(task_id, None)
-            await self._send_proactive(session_key, reason)
-
-        task = asyncio.create_task(_fire())
-        self._scheduled_tasks[task_id] = task
-        logger.info(
-            f"[Proactive] 已安排定时回复: {session_key}, "
-            f"延迟 {delay_minutes} 分钟, 原因: {reason}"
-        )
-        return f"Proactive reply scheduled in {delay_minutes} minutes."
+        if session is not None:
+            session["round_count"] = 0
+            session["ai_judge_count"] = 0
+            session["ai_judge_cooldown_until"] = ""
+            session["consecutive_proactive_count"] = 0
+        self._bump_notification_generation(session_key)
+        for table in (self._judge_window_tasks, self._cooldown_wakeup_tasks):
+            task = table.pop(session_key, None)
+            if task and not task.done():
+                task.cancel()
+        task = self._auto_tasks.pop(session_key, None)
+        if task and not task.done():
+            task.cancel()
+        self._mark_dirty()
 
     # 会话设置
 
+    async def _set_enabled(self, key: str, field: str, enabled: bool, resets: dict):
+        async with self._settings_lock:
+            session = self._get_or_create_session(key)
+            before = {name: session.get(name) for name in (field, *resets)}
+            session.update({field: enabled, **resets})
+            self._bump_notification_generation(key)
+            self._mark_dirty()
+            if await self._save_registry() is False:
+                # Restore just this rule, without replacing activity or routing state.
+                for name, value in before.items():
+                    session[name] = value
+                self._mark_dirty()
+                raise OSError("Could not save the proactive reply rule")
+
     async def set_timeout_enabled(self, session_key: str, enabled: bool):
-        session = self._get_or_create_session(session_key)
-        session["timeout_enabled"] = enabled
-        await self._save_registry()
+        await self._set_enabled(session_key, "timeout_enabled", enabled, {})
 
     async def set_round_enabled(self, session_key: str, enabled: bool):
-        session = self._get_or_create_session(session_key)
-        session["round_enabled"] = enabled
-        session["round_count"] = 0
-        await self._save_registry()
+        await self._set_enabled(
+            session_key, "round_enabled", enabled, {"round_count": 0}
+        )
 
     async def set_ai_judge_enabled(self, session_key: str, enabled: bool):
-        """开启/关闭 AI 判断主动回复。关闭时一并清空计数与冷却状态。"""
-        session = self._get_or_create_session(session_key)
-        session["ai_judge_enabled"] = enabled
-        session["ai_judge_count"] = 0
-        session["ai_judge_cooldown_until"] = ""
-        await self._save_registry()
+        await self._set_enabled(
+            session_key,
+            "ai_judge_enabled",
+            enabled,
+            {"ai_judge_count": 0, "ai_judge_cooldown_until": ""},
+        )
 
     def get_session_settings(self, session_key: str) -> dict:
         return self._sessions.get(session_key, {})
@@ -317,23 +553,93 @@ class ProactiveManager:
 
     # 核心：生成并发送主动回复
 
+    def _provider_for(self, umo: str):
+        if self._scoped_provider_getter:
+            return self._scoped_provider_getter(umo)
+        return self._provider_getter() if self._provider_getter else None
+
+    def _provider_candidates(self, umo: str) -> list:
+        """Provider 候选列表：candidates_getter 优先，退回 scoped/global getter。"""
+        if self._candidates_getter:
+            try:
+                candidates = list(self._candidates_getter(umo) or [])
+            except Exception as e:
+                logger.warning(f"[Proactive] 候选 Provider 获取失败: {e}")
+                candidates = []
+            return [p for p in candidates if p]
+        provider = self._provider_for(umo)
+        return [provider] if provider else []
+
+    async def _call_llm(self, provider, *, prompt: str, system_prompt: str):
+        """单发 LLM 调用（按超时预算，不重试）；超时/异常返回 None。
+
+        CancelledError（外层任务取消）原样上抛，不落入候选回退。
+        """
+        name = getattr(provider, "name", "") or "provider"
+        try:
+            return await asyncio.wait_for(
+                provider.text_chat(prompt=prompt, system_prompt=system_prompt),
+                timeout=_PROACTIVE_LLM_TIMEOUT,
+            )
+        except TimeoutError:
+            logger.warning(
+                f"[Proactive] LLM 调用超时（>{_PROACTIVE_LLM_TIMEOUT:.0f}s），放弃候选 {name}"
+            )
+            return None
+        except Exception as e:
+            logger.warning(f"[Proactive] LLM 调用失败 ({name}): {e}")
+            return None
+
+    async def _is_quiet(self, umo: str) -> bool:
+        if not self._quiet_hours or not umo:
+            return False
+        try:
+            return await self._quiet_hours(umo)
+        except Exception:
+            logger.warning(
+                "[Proactive] Could not read quiet hours; skipping automatic reply"
+            )
+            return True
+
+    def _dispatch_blocker(self, session_key: str) -> str:
+        """派发短检查：返回阻塞原因（busy/inflight），无阻塞返回空串。
+
+        仅做无副作用的状态检查，不获取 in-flight 执行权——避免把普通
+        消息挤进缓冲；派发仲裁由会话锁 + 投递前的代际复核承担。
+        """
+        if self._busy_check:
+            try:
+                if bool(self._busy_check(session_key)):
+                    return "busy"
+            except Exception:
+                pass
+        if self._context_mgr and hasattr(self._context_mgr, "inflight_mgr"):
+            if self._context_mgr.inflight_mgr.is_inflight(session_key):
+                return "inflight"
+        return ""
+
     async def _send_proactive(
         self,
         session_key: str,
         reason: str,
-        include_reason: bool = True,
-        force_reply: bool = False,
+        *,
+        expected_umo: str | None = None,
+        snapshot: str | None = None,
+        gen: int | None = None,
     ) -> bool:
-        """生成主动回复并发送。成功发送返回 True；任何原因未发送（LLM 返回空、
-        清洗后为空、发送失败、异常）返回 False，供调用方决定后续动作（如是否冷却）。
+        """Generate and send only a validated proactive message.
 
         Args:
-            include_reason: 是否把 reason 作为 "Trigger reason" 放进生成 prompt。
-                AI 判断触发时应传 False —— reason 是机器内部决策，塞给生成 LLM
-                只是同义反复的"人机消息"，不如直接用群聊上下文让它自然插话。
-            force_reply: 强制生成（AI 判断触发用）。True 时改用专门 suffix，去掉
-                "output empty to abort" 指令 —— 因为判断阶段已决策该回，生成阶段
-                不应再二次否定导致 content=None。
+            session_key: The plugin session to use for context.
+            reason: Trigger context, or an empty string after an AI judge decision.
+            expected_umo: The destination when the trigger was scheduled.
+            snapshot: Shared pure-text conversation snapshot (judge and
+                generation must see the same view); loaded fresh when omitted.
+            gen: Notification generation captured before judging; captured at
+                generation start when omitted.
+
+        Returns:
+            Whether the full message was handed to the platform (send receipt).
         """
         session = self._sessions.get(session_key)
         if not session:
@@ -341,37 +647,54 @@ class ProactiveManager:
             return False
 
         umo = session.get("umo", "")
+        row = self._begin_trace(session_key, umo)
+        if self._closed or (
+            gen is not None and self._notification_invalid(session_key, gen)
+        ):
+            self._note(row, "invalidated")
+            return False
         # 需要先收到过至少一条消息才能获取真实的 UMO（平台实例 ID）
         if not umo:
             logger.debug(
                 f"[Proactive] 会话 {session_key} 尚未收到过消息（UMO 为空），跳过主动回复"
             )
+            self._note(row, "no_origin")
             return False
 
-        if self._context_mgr and hasattr(self._context_mgr, "inflight_mgr"):
-            if self._context_mgr.inflight_mgr.is_inflight(session_key):
-                logger.debug(
-                    f"[Proactive] 会话 {session_key} 正在进行 AI 请求 (in-flight)，跳过主动回复"
-                )
-                return False
+        # 目的地守卫：触发时的目的地必须仍是会话当前记录
+        if expected_umo is not None and umo != expected_umo:
+            self._note(row, "stale_scope")
+            return False
+        if await self._is_quiet(umo):
+            self._note(row, "quiet")
+            return False
+
+        # 派发前短检查：普通回合待处理/进行中时不启动生成（不获取执行权，
+        # 避免把普通消息挤进缓冲）；生成期间由会话锁与代际复核仲裁
+        blocker = self._dispatch_blocker(session_key)
+        if blocker:
+            logger.debug(
+                f"[Proactive] 会话 {session_key} 派发前检查未通过（{blocker}），跳过主动回复"
+            )
+            self._note(row, blocker)
+            return False
+
+        if gen is None:
+            gen = self._notification_generation_start(session_key)
 
         try:
-            # 1. 获取 Provider
-            provider = None
-            if self._provider_getter:
-                try:
-                    provider = self._provider_getter()
-                except Exception:
-                    pass
-            if not provider:
+            # 1. 获取 Provider 候选（尚未发出内容，失败可逐个回退）
+            candidates = self._provider_candidates(umo)
+            if not candidates:
                 logger.warning("[Proactive] 无可用 Provider，跳过主动回复")
+                self._note(row, "no_provider")
                 return False
 
             # 2. 构建系统 Prompt
             system_prompt = ""
             if self._persona_mgr:
                 try:
-                    system_prompt = await self._persona_mgr.get_system_prompt()
+                    system_prompt = await self._persona_mgr.get_system_prompt(umo)
                 except Exception:
                     pass
 
@@ -379,158 +702,269 @@ class ProactiveManager:
             system_prompt = system_prompt or ""
             system_prompt = f"当前时间: {format_current_time()}\n\n" + system_prompt
 
-            is_group = ":private:" not in session_key
-            if force_reply and is_group:
-                # AI 判断已决策该回：用强制生成 suffix（去掉 abort 指令），
-                # 避免生成阶段二次否定导致 content=None
-                system_prompt += AI_JUDGE_PROACTIVE_SUFFIX
-            else:
-                system_prompt += (
-                    PROACTIVE_SYSTEM_SUFFIX_GROUP
-                    if is_group
-                    else PROACTIVE_SYSTEM_SUFFIX_PRIVATE
-                )
+            # 注入调用方提供的会话上下文前缀（如群信息缓存）
+            if self._context_prefix:
+                try:
+                    prefix = self._context_prefix(session_key)
+                    if prefix and prefix.strip():
+                        system_prompt = f"{system_prompt}\n\n{prefix.strip()}"
+                except Exception:
+                    pass
 
-            # 3. 注入记忆
-            if self._memory_mgr:
+            is_group = self._is_group_session(session_key, umo)
+            system_prompt += (
+                PROACTIVE_SYSTEM_SUFFIX_GROUP
+                if is_group
+                else PROACTIVE_SYSTEM_SUFFIX_PRIVATE
+            )
+
+            # 3. 会话快照：判断与生成共用同一份纯文本视图；为空时此处补取
+            if snapshot is None:
+                snapshot = await self._get_recent_context(session_key)
+
+            # 记忆检索用对话内容而非触发原因（触发原因是内部状态描述，
+            # 不构成有意义的语义查询）
+            if self._memory_mgr and snapshot:
                 try:
                     memory_text = await self._memory_mgr.get_memory_prompt(
                         session_key,
-                        query=reason,
+                        query=snapshot,
                     )
                     if memory_text:
                         system_prompt += f"\n\n{memory_text}"
                 except Exception:
                     pass
 
-            # 4. 获取最近上下文
-            recent_text = await self._get_recent_context(session_key)
+            system_prompt += _PROACTIVE_OUTPUT_FORMAT
 
-            # 5. 构建 prompt
-            #    include_reason=False 时不塞 Trigger reason（避免把机器决策伪装成
-            #    user 输入），直接用群聊上下文让 LLM 生成自然插话
+            # 4. 组装 Prompt（不把判断的内部决策当作聊天内容）
             prompt_parts = []
-            if include_reason and reason:
+            if reason:
                 prompt_parts.append(f"Trigger reason: {reason}")
-            if recent_text:
-                prompt_parts.append(f"Recent conversation:\n{recent_text}")
+            if snapshot:
+                prompt_parts.append(f"Recent conversation:\n{snapshot}")
             prompt = "\n\n".join(prompt_parts)
 
-            # 6. 调用 LLM
-            response = await provider.text_chat(
-                prompt=prompt,
-                system_prompt=system_prompt,
-            )
-            if not response or not response.completion_text:
-                logger.warning("[Proactive] LLM 返回空，跳过主动回复")
+            # 5. 调用 LLM（单发+超时预算；未发出内容前逐个回退候选 Provider。
+            # 结构化 null 是有效决策：解析发生在回退之后，null 不会触发回退）
+            response = None
+            used_provider = None
+            for provider in candidates:
+                used_provider = provider
+                response = await self._call_llm(
+                    provider, prompt=prompt, system_prompt=system_prompt
+                )
+                if response and getattr(response, "role", None) != "err":
+                    break
+                response = None
+            if response is None or used_provider is None:
+                self._note(row, "model_failed")
                 return False
-
-            text = response.completion_text.strip()
+            text = _parse_proactive_message(response.completion_text)
             if not text:
+                logger.debug("[Proactive] No validated message to send")
+                self._note(row, "silent")
                 return False
 
-            # 7. 文本清洗
+            # 6. 文本清洗
             if self._clean_fn:
                 text = self._clean_fn(text)
 
             if not text:
+                self._note(row, "silent")
                 return False
 
-            # 8. 发送消息（支持分段）
-            from astrbot.core.message.components import Plain
-            from astrbot.core.message.message_event_result import MessageChain
-
-            if self._split_fn:
-                segments = self._split_fn(text)
-            else:
-                segments = [text]
-
-            if len(segments) <= 1:
-                chain = MessageChain([Plain(text)])
-                sent = await self._context.send_message(umo, chain)
-                if not sent:
-                    logger.warning(f"[Proactive] 发送失败: {session_key}")
-                    return False
-            else:
-                logger.info(f"[Proactive] 分段发送: {len(segments)} 段")
-                delay_ms = max(0, min(self._cfg_int("split_delay_ms", 800), 5000))
-                for seg_idx, segment in enumerate(segments):
-                    chain = MessageChain([Plain(segment)])
-                    sent = await self._context.send_message(umo, chain)
-                    if not sent:
-                        logger.warning(
-                            f"[Proactive] 分段发送失败 ({seg_idx + 1}/{len(segments)}): {session_key}"
-                        )
-                        break
-                    if seg_idx < len(segments) - 1:
-                        await asyncio.sleep(delay_ms / 1000)
-
-            logger.info(f"[Proactive] 已发送主动回复到 {session_key}: {text[:50]}...")
-
-            # 9. 重置轮数计数器（回复已发送，从零开始重新计数）
-            session["round_count"] = 0
-            await self._save_registry()
-
-            # 10. 保存到上下文（只存 assistant 回复，不伪造 user 触发消息，
-            #     避免 [Proactive Reply Trigger] 这类系统标记污染上下文、误导后续判断；
-            #     前缀〔AI主动发言〕为插件可信元数据，区分主动插话与被动应答）
-            if self._context_mgr:
-                try:
-                    assistant_msg = {
-                        "role": "assistant",
-                        "content": f"〔AI主动发言〕{text}",
-                    }
-                    await self._context_mgr.append_assistant_message(
-                        session_key,
-                        assistant_msg,
-                        provider=provider,
+            # 7. 发送仲裁：会话锁内完成守卫复核 + 全部分段投递 + 历史写入，
+            # 与普通回合/会话重置共用同一把锁串行化；锁不可用时退化为直接投递
+            if self._context_mgr and hasattr(self._context_mgr, "get_session_lock"):
+                async with self._context_mgr.get_session_lock(session_key):
+                    return await self._dispatch_validated(
+                        session_key, session, umo, gen, row, text, used_provider
                     )
-                except Exception as e:
-                    logger.warning(f"[Proactive] 保存主动回复到上下文失败: {e}")
-
-            return True
+            return await self._dispatch_validated(
+                session_key, session, umo, gen, row, text, used_provider
+            )
 
         except Exception as e:
             logger.error(f"[Proactive] 主动回复失败 [{session_key}]: {e}")
+            self._note(row, "failed")
             return False
 
-    async def _render_recent_messages(self, session_key: str, max_messages: int) -> str:
-        """把最近上下文渲染为统一的纯文本视图（判断与生成共用）。
+    async def _dispatch_validated(
+        self,
+        session_key: str,
+        session: dict,
+        umo: str,
+        gen: int,
+        row: dict | None,
+        text: str,
+        used_provider,
+    ) -> bool:
+        """守卫复核 + 分段投递 + 历史写入（调用方已持有会话锁或处于无锁形态）。
+
+        首段与每段前都重新检查目的地/安静时段/通知代际/in-flight/忙碌；
+        适配器异常只中断后续分段，已投递的分段照常保留并入库，
+        回执只反映真实交到平台手里的文本。
+        """
+        from astrbot.core.message.components import Plain
+
+        if self._split_fn:
+            segments = self._split_fn(text)
+        else:
+            segments = [text]
+
+        handed: list[str] = []
+        if len(segments) > 1:
+            logger.info(f"[Proactive] 分段发送: {len(segments)} 段")
+        delay_ms = max(0, min(self._cfg_int("split_delay_ms", 800), 5000))
+        for seg_idx, segment in enumerate(segments):
+            # 首段与每段前复核（目的为捕获生成/等待锁期间发生的变化）
+            if session.get("umo") != umo or await self._is_quiet(umo):
+                self._note(row, "stale_scope")
+                break
+            if self._notification_invalid(session_key, gen):
+                logger.info(
+                    f"[Proactive] 投递前发现新用户消息，停止主动发送 [{session_key}]"
+                )
+                self._note(row, "invalidated")
+                break
+            blocker = self._dispatch_blocker(session_key)
+            if blocker:
+                logger.debug(
+                    f"[Proactive] 投递前复核发现 {blocker}，停止主动发送 [{session_key}]"
+                )
+                self._note(row, blocker)
+                break
+            try:
+                sent = await self._send_chain(umo, [Plain(segment)])
+            except Exception as e:
+                logger.warning(
+                    f"[Proactive] 分段发送异常 ({seg_idx + 1}/{len(segments)}): {e}"
+                )
+                sent = False
+            if not sent:
+                logger.warning(
+                    f"[Proactive] 分段发送失败 ({seg_idx + 1}/{len(segments)}): {session_key}"
+                )
+                break
+            handed.append(segment)
+            if seg_idx < len(segments) - 1:
+                await asyncio.sleep(delay_ms / 1000)
+
+        if not handed:
+            self._note(row, "send_failed")
+            return False
+
+        fully_delivered = len(handed) == len(segments)
+        self._note(row, "sent" if fully_delivered else "partial")
+
+        # 只保存真正交到平台手里的文本，分段失败时不虚构未送达内容
+        handed_text = "\n".join(handed)
+        logger.info(
+            f"[Proactive] 已发送主动回复到 {session_key}: {handed_text[:50]}..."
+        )
+
+        # 回执制计数：完整送达才重置轮数计数器（从零重新计数）
+        if fully_delivered and not self._notification_invalid(session_key, gen):
+            session["round_count"] = 0
+            self._mark_dirty()
+            await self._save_registry()
+
+        # 保存到上下文（只存 assistant 回叙，不伪造 user 触发消息，
+        # 避免 [Proactive Reply Trigger] 这类系统标记污染上下文、误导后续判断；
+        # 前缀〔AI主动发言〕为插件可信元数据，区分主动插话与被动应答）
+        if self._context_mgr:
+            try:
+                assistant_msg = {
+                    "role": "assistant",
+                    "content": f"〔AI主动发言〕{handed_text}",
+                }
+                await self._context_mgr.append_assistant_message(
+                    session_key,
+                    assistant_msg,
+                    provider=used_provider,
+                )
+            except Exception as e:
+                logger.warning(f"[Proactive] 保存主动回复到上下文失败: {e}")
+
+        return fully_delivered
+
+    async def _send_chain(self, umo: str, components: list) -> bool:
+        """发送消息链：优先调用方提供的共享传输（与主发送路径一致），
+        否则回退 StarContext.send_message（包装为 MessageChain）。"""
+        if self._send_chain_fn is not None:
+            try:
+                return bool(await self._send_chain_fn(umo, components))
+            except Exception as e:
+                logger.warning(f"[Proactive] 共享发送通道失败: {e}")
+                return False
+        from astrbot.core.message.message_event_result import MessageChain
+
+        return bool(await self._context.send_message(umo, MessageChain(components)))
+
+    async def _load_context_snapshot(self, session_key: str) -> list[dict]:
+        """取一份原始上下文快照（判断与生成共用的唯一读取点）。
+
+        生产走 context_mgr.repo.get_context（原始仓库行，不做图片还原，
+        快照保持轻量）；无 repo 的桩/旧形态退回 context_mgr.load_context。
+        """
+        context_mgr = self._context_mgr
+        repo = getattr(context_mgr, "repo", None) if context_mgr else None
+        if repo is not None and hasattr(repo, "get_context"):
+            try:
+                return list(await repo.get_context(session_key))
+            except Exception as e:
+                logger.warning(f"[Proactive] 上下文快照获取失败 [{session_key}]: {e}")
+                return []
+        if context_mgr is not None and hasattr(context_mgr, "load_context"):
+            try:
+                return list(await context_mgr.load_context(session_key))
+            except Exception:
+                return []
+        return []
+
+    def _render_context_rows(self, messages: list[dict], max_messages: int) -> str:
+        """把原始上下文行渲染为统一的纯文本视图（判断与生成共用）。
 
         同时纳入 user / observed / assistant 三类消息：observed（被动旁观）
         与 user 统一标记为 user（都是群成员发言），被动身份由消息内嵌的
         可信元数据头（〔群聊旁观消息…〕，见 context/semantics.py）表达。
-        AI 判断插话与最终生成回复必须看到同一份视图，避免判断阶段
-        依赖的消息在生成阶段不可见、两阶段对发言者理解不一致。
+        判断插话与最终生成回复必须看到同一份视图，避免判断阶段依赖的
+        消息在生成阶段不可见、两阶段对发言者理解不一致。
         """
-        if not self._context_mgr:
+        if max_messages <= 0:
             return ""
+        recent = []
+        for msg in reversed(messages):
+            role = msg.get("role", "")
+            if role not in ("user", "assistant", "observed"):
+                continue
+            content = msg.get("content", "")
+            if isinstance(content, list):
+                content = " ".join(
+                    p.get("text", "")
+                    for p in content
+                    if isinstance(p, dict) and p.get("type") == "text"
+                )
+            if not content:
+                continue
+            # assistant 保留原角色；user/observed 统一为 user（群成员发言）
+            label = "assistant" if role == "assistant" else "user"
+            # 为群成员消息注入 [msg:ID] 标记（assistant 主动发言无消息 ID）
+            msg_id = msg.get("message_id", "")
+            if label == "user" and msg_id and not msg.get("batch_members"):
+                content = f"[msg:{msg_id}] {content}"
+            recent.append(f"[{label}]: {content}")
+            if len(recent) >= max_messages:
+                break
+        return "\n".join(reversed(recent))
+
+    async def _render_recent_messages(self, session_key: str, max_messages: int) -> str:
+        """渲染最近上下文的纯文本视图（判断与生成共用同一快照）。"""
         try:
-            messages = await self._context_mgr.load_context(session_key)
-            recent = []
-            for msg in reversed(messages):
-                role = msg.get("role", "")
-                if role not in ("user", "assistant", "observed"):
-                    continue
-                content = msg.get("content", "")
-                if isinstance(content, list):
-                    content = " ".join(
-                        p.get("text", "")
-                        for p in content
-                        if isinstance(p, dict) and p.get("type") == "text"
-                    )
-                if not content:
-                    continue
-                # assistant 保留原角色；user/observed 统一为 user（群成员发言）
-                label = "assistant" if role == "assistant" else "user"
-                # 为群成员消息注入 [msg:ID] 标记（assistant 主动发言无消息 ID）
-                msg_id = msg.get("message_id", "")
-                if label == "user" and msg_id:
-                    content = f"[msg:{msg_id}] {content}"
-                recent.append(f"[{label}]: {content}")
-                if len(recent) >= max_messages:
-                    break
-            return "\n".join(reversed(recent))
+            return self._render_context_rows(
+                await self._load_context_snapshot(session_key), max_messages
+            )
         except Exception:
             return ""
 
@@ -558,40 +992,55 @@ class ProactiveManager:
             return False
 
     async def _ai_judge_and_reply(self, session_key: str):
-        """AI 判断入口：先轻量判断，YES 才生成回复并进入冷却；NO 仅记录日志。"""
+        """AI 判断入口：先轻量判断，YES 才生成回复并进入冷却；NO 仅记录日志。
+
+        判断与生成共用同一份纯文本快照（一次性取自原始上下文库），
+        通知代际在判断前捕获：判断或生成期间到达的新用户消息
+        都会使本次主动回复失效。
+        """
         session = self._sessions.get(session_key)
         if not session:
             return
+        if not self._auto_trigger_allowed(session_key, session):
+            return
+        umo = session.get("umo", "")
         # 二次确认非冷却（防止外部重置计数后又攒满的极端竞态）
         cooldown_sec = self._cfg_int("proactive_ai_judge_cooldown", 300)
         if self._is_ai_judge_in_cooldown(session, cooldown_sec):
             return
 
+        gen = self._notification_generation_start(session_key)
+        row = self._begin_trace(session_key, umo)
         try:
-            should_reply = await self._judge_should_reply(session_key)
+            snapshot = await self._get_judge_context(session_key)
+        except Exception as e:
+            logger.error(f"[Proactive] AI 判断上下文获取失败 [{session_key}]: {e}")
+            return
+
+        try:
+            should_reply = await self._judge_with_snapshot(session_key, umo, snapshot)
         except Exception as e:
             logger.error(f"[Proactive] AI 判断异常 [{session_key}]: {e}")
             should_reply = False
 
         if not should_reply:
+            self._note(row, "judged_no")
             logger.info(f"[Proactive] AI 判断为 NO，不插话 [{session_key}]")
             return
 
-        # AI 判断触发：不塞 Trigger reason（同义反复的人机消息），且用强制生成
-        # suffix（去掉 abort 指令）—— 判断已决策该回，生成阶段不再二次否定
+        self._note(row, "judged_yes")
+        # A positive judge result permits generation, not unconditional sending.
         sent = await self._send_proactive(
-            session_key, "", include_reason=False, force_reply=True
+            session_key, "", expected_umo=umo, snapshot=snapshot, gen=gen
         )
 
-        # 仅在真正发送成功后才进入冷却；生成失败/模型放弃/发送失败都不冷却，
-        # 让下次攒够消息时重新判断，避免"没发消息还白白冷却"。
+        # 仅在真正发送成功（回执）后才进入冷却；生成失败/模型放弃/发送失败
+        # 都不冷却，让下次攒够消息时重新判断，避免"没发消息还白白冷却"。
         session = self._sessions.get(session_key)
         if not session:
             return
-        if not sent:
-            logger.info(
-                f"[Proactive] 回复未发送（生成失败或模型放弃），不进入冷却 [{session_key}]"
-            )
+        if not sent or self._notification_invalid(session_key, gen):
+            logger.info(f"[Proactive] 回复未完成或已失效，不进入冷却 [{session_key}]")
             return
         if cooldown_sec > 0:
             until = datetime.now(_SHANGHAI_TZ) + timedelta(seconds=cooldown_sec)
@@ -608,6 +1057,8 @@ class ProactiveManager:
         old = self._cooldown_wakeup_tasks.pop(session_key, None)
         if old and not old.done():
             old.cancel()
+        if self._closed:
+            return
         task = asyncio.create_task(
             self._ai_judge_cooldown_wakeup(session_key, cooldown_sec)
         )
@@ -623,7 +1074,9 @@ class ProactiveManager:
         except asyncio.CancelledError:
             return
         finally:
-            self._cooldown_wakeup_tasks.pop(session_key, None)
+            # 按任务身份清理：旧任务被取消时不得移除新任务的登记
+            if self._cooldown_wakeup_tasks.get(session_key) is asyncio.current_task():
+                self._cooldown_wakeup_tasks.pop(session_key, None)
 
         session = self._sessions.get(session_key)
         if not session or not session.get("ai_judge_enabled"):
@@ -640,12 +1093,15 @@ class ProactiveManager:
             return
 
         # 累计够：立即触发一次判断（复用 _ai_judge_and_reply，YES 会重新进入冷却）
-        session["ai_judge_count"] = 0
-        await self._save_registry()
+        if not self._spawn_auto(
+            session_key, self._auto_judge_after_cooldown(session_key, count)
+        ):
+            # 已有自动任务在跑：保留累计计数，等下一次消息重新触发
+            self._mark_dirty()
+            return
         logger.info(
             f"[Proactive] 冷却到期，累计 {count} 条消息，立即触发判断 [{session_key}]"
         )
-        asyncio.create_task(self._ai_judge_and_reply(session_key))
 
     def _schedule_judge_window(self, session_key: str):
         """重置判断窗口：每条新消息都重置，等消息消停（窗口到期）后一次性判断。
@@ -659,6 +1115,8 @@ class ProactiveManager:
         old = self._judge_window_tasks.pop(session_key, None)
         if old and not old.done():
             old.cancel()
+        if self._closed:
+            return
         task = asyncio.create_task(
             self._on_judge_window_expired(session_key, window_ms / 1000.0)
         )
@@ -671,10 +1129,14 @@ class ProactiveManager:
         except asyncio.CancelledError:
             return
         finally:
-            self._judge_window_tasks.pop(session_key, None)
+            # 按任务身份清理：旧任务被取消时不得移除新任务的登记
+            if self._judge_window_tasks.get(session_key) is asyncio.current_task():
+                self._judge_window_tasks.pop(session_key, None)
 
         session = self._sessions.get(session_key)
         if not session or not session.get("ai_judge_enabled"):
+            return
+        if not self._auto_trigger_allowed(session_key, session):
             return
 
         interval = self._cfg_int("proactive_ai_judge_interval", 5)
@@ -688,26 +1150,93 @@ class ProactiveManager:
             # 冷却中：保留累计计数，由冷却唤醒任务到期后处理
             return
 
-        session["ai_judge_count"] = 0
-        await self._save_registry()
+        if not self._spawn_auto(
+            session_key, self._auto_judge_from_window(session_key, count)
+        ):
+            # 已有自动任务在跑：保留累计计数，等下一次消息重新触发
+            return
         logger.info(
             f"[Proactive] 消息消停，累计 {count} 条，一次性触发 AI 判断 [{session_key}]"
         )
-        asyncio.create_task(self._ai_judge_and_reply(session_key))
+
+    async def _auto_judge_from_window(self, session_key: str, count: int):
+        """判断窗口触发的自动任务：先持久化计数清零，再执行判断与发送。"""
+        session = self._sessions.get(session_key)
+        if not session:
+            return
+        session["ai_judge_count"] = 0
+        await self._save_registry()
+        await self._ai_judge_and_reply(session_key)
+
+    async def _auto_judge_after_cooldown(self, session_key: str, count: int):
+        """冷却唤醒触发的自动任务：先持久化计数清零，再执行判断与发送。"""
+        session = self._sessions.get(session_key)
+        if not session:
+            return
+        session["ai_judge_count"] = 0
+        await self._save_registry()
+        await self._ai_judge_and_reply(session_key)
+
+    async def _auto_round_trigger(self, session_key: str, reason: str, gen: int):
+        session = self._sessions.get(session_key)
+        if (
+            not session
+            or not session.get("round_enabled")
+            or not self._auto_trigger_allowed(session_key, session)
+            or self._notification_invalid(session_key, gen)
+        ):
+            return
+        await self._send_proactive(
+            session_key, reason, expected_umo=session.get("umo"), gen=gen
+        )
+
+    async def _auto_timeout_trigger(
+        self,
+        session_key: str,
+        reason: str,
+        expected_umo: str | None,
+        gen: int | None = None,
+    ):
+        session = self._sessions.get(session_key)
+        if not session:
+            return
+        if gen is not None and (
+            not session.get("timeout_enabled")
+            or self._notification_invalid(session_key, gen)
+        ):
+            return
+        if not await self._send_proactive(
+            session_key, reason, expected_umo=expected_umo, gen=gen
+        ):
+            return
+        if gen is not None and self._notification_invalid(session_key, gen):
+            return
+        session["consecutive_proactive_count"] = (
+            session.get("consecutive_proactive_count", 0) + 1
+        )
+        self._mark_dirty()
+        await self._save_registry()
 
     async def _judge_should_reply(self, session_key: str) -> bool:
         """轻量 LLM 判断：当前群聊上下文是否适合主动插话。任何异常均保守返回 False。"""
-        provider = None
-        if self._provider_getter:
-            try:
-                provider = self._provider_getter()
-            except Exception:
-                pass
-        if not provider:
+        umo = self._sessions.get(session_key, {}).get("umo", "")
+        recent_text = await self._get_judge_context(session_key)
+        return await self._judge_with_snapshot(session_key, umo, recent_text)
+
+    async def _judge_with_snapshot(
+        self, session_key: str, umo: str, recent_text: str
+    ) -> bool:
+        """对给定纯文本快照执行判断（与生成共用同一份快照）。
+
+        候选 Provider 单发+超时预算：错误/err/空含混回答回退下一候选；
+        有效 NO 是明确决策，立即定论不回退。
+        """
+        if await self._is_quiet(umo):
+            return False
+        candidates = self._provider_candidates(umo)
+        if not candidates:
             logger.warning("[Proactive] AI 判断无可用 Provider，跳过")
             return False
-
-        recent_text = await self._get_judge_context(session_key)
         if not recent_text:
             logger.debug(f"[Proactive] AI 判断无可用上下文 [{session_key}]")
             return False
@@ -720,32 +1249,20 @@ class ProactiveManager:
             f"{recent_text}\n\n"
             "只回答 YES 或 NO。"
         )
-        try:
-            response = await provider.text_chat(
-                prompt=prompt,
-                system_prompt=AI_JUDGE_SYSTEM_PROMPT,
+        for provider in candidates:
+            response = await self._call_llm(
+                provider, prompt=prompt, system_prompt=AI_JUDGE_SYSTEM_PROMPT
             )
-        except Exception as e:
-            logger.warning(f"[Proactive] AI 判断 LLM 调用失败 [{session_key}]: {e}")
-            return False
-        if not response or not response.completion_text:
-            logger.warning(f"[Proactive] AI 判断 LLM 返回空 [{session_key}]")
-            return False
-
-        text = response.completion_text.strip().upper()
-        # 解析 YES/NO：优先看开头，再看是否包含
-        if text.startswith("YES"):
-            return True
-        if text.startswith("NO"):
-            return False
-        has_yes = "YES" in text
-        has_no = "NO" in text
-        if has_yes and not has_no:
-            return True
-        if has_no and not has_yes:
-            return False
-        # 模糊或冲突 → 保守不回
-        logger.debug(f"[Proactive] AI 判断结果解析失败，保守视为 NO: {text[:30]}")
+            if not response or getattr(response, "role", None) == "err":
+                continue
+            decision = response.completion_text
+            if not isinstance(decision, str):
+                continue
+            normalized = decision.strip().upper()
+            if normalized == "YES":
+                return True
+            if normalized == "NO":
+                return False
         return False
 
     async def _get_judge_context(self, session_key: str) -> str:
@@ -766,9 +1283,10 @@ class ProactiveManager:
     async def _timeout_monitor(self):
         """每 60 秒检查一次超时触发，并顺便 flush 脏数据。
 
-        改进：不再 100% 触发，而是结合概率和最大连续次数：
+        不再 100% 触发，而是结合概率和回执制的最大连续次数：
         - proactive_timeout_probability: 每次超时的触发概率 (0.0~1.0, 默认 0.3)
-        - proactive_timeout_max_consecutive: 连续主动回复最大次数 (默认 2，0=不限)
+        - proactive_timeout_max_consecutive: 连续主动（发送成功）最大次数
+          (默认 2，0=不限)
         """
         while self._running:
             try:
@@ -785,50 +1303,18 @@ class ProactiveManager:
                 probability = self._cfg_int("proactive_timeout_probability", 30)
                 probability = max(0, min(probability, 100)) / 100.0
 
-                # 最大连续次数 (默认 2, 0=不限)
+                # 最大连续次数 (默认 2, 0=不限；按发送回执计数)
                 max_consecutive = self._cfg_int("proactive_timeout_max_consecutive", 2)
 
-                now = datetime.now(_SHANGHAI_TZ)
                 for key, session in list(self._sessions.items()):
-                    if not session.get("timeout_enabled"):
-                        continue
-
-                    # 连续次数已达上限 → 跳过，等用户发消息后重置
-                    if (
-                        max_consecutive > 0
-                        and session.get("consecutive_proactive_count", 0)
-                        >= max_consecutive
-                    ):
-                        continue
-
-                    last_str = session.get("last_message_at", "")
-                    if not last_str:
-                        continue
-
                     try:
-                        last = datetime.fromisoformat(last_str)
-                        if last.tzinfo is None:
-                            last = last.replace(tzinfo=_SHANGHAI_TZ)
-                        elapsed_min = (now - last).total_seconds() / 60
-                        if elapsed_min >= timeout_min:
-                            # 概率判定：未命中则仅更新时间戳，不触发
-                            if random.random() > probability:
-                                session["last_message_at"] = _shanghai_now_iso()
-                                self._mark_dirty()
-                                continue
-
-                            reason = (
-                                f"用户已 {int(elapsed_min)} 分钟未发消息"
-                                f"（超时阈值 {timeout_min} 分钟）"
-                            )
-                            # 更新时间戳防止重复触发
-                            session["last_message_at"] = _shanghai_now_iso()
-                            # 累加连续主动回复计数
-                            session["consecutive_proactive_count"] = (
-                                session.get("consecutive_proactive_count", 0) + 1
-                            )
-                            await self._save_registry()
-                            asyncio.create_task(self._send_proactive(key, reason))
+                        await self._timeout_tick(
+                            key,
+                            session,
+                            timeout_min=timeout_min,
+                            probability=probability,
+                            max_consecutive=max_consecutive,
+                        )
                     except Exception:
                         continue
 
@@ -837,21 +1323,96 @@ class ProactiveManager:
             except Exception as e:
                 logger.error(f"[Proactive] 超时监控异常: {e}")
 
+    async def _timeout_tick(
+        self,
+        key: str,
+        session: dict,
+        *,
+        timeout_min: int,
+        probability: float,
+        max_consecutive: int,
+    ):
+        """单个会话的一次超时检查；命中则派发该会话唯一的自动任务。
+
+        触发时仅刷新时间戳（防止热循环重触发）并持久化；连续主动计数
+        由 _auto_timeout_trigger 在发送回执后累加。
+        """
+        if not session.get("timeout_enabled"):
+            return
+        # 旧注册表条目不自动发送（见 _auto_trigger_allowed）
+        if not self._auto_trigger_allowed(key, session):
+            return
+
+        # 连续次数已达上限 → 跳过，等用户发消息后重置
+        if (
+            max_consecutive > 0
+            and session.get("consecutive_proactive_count", 0) >= max_consecutive
+        ):
+            return
+
+        last_str = session.get("last_message_at", "")
+        if not last_str:
+            return
+
+        try:
+            last = datetime.fromisoformat(last_str)
+            if last.tzinfo is None:
+                last = last.replace(tzinfo=_SHANGHAI_TZ)
+        except ValueError:
+            return
+        now = datetime.now(_SHANGHAI_TZ)
+        elapsed_min = (now - last).total_seconds() / 60
+        if elapsed_min < timeout_min:
+            return
+
+        if await self._is_quiet(session.get("umo", "")):
+            return
+        if (
+            not session.get("timeout_enabled")
+            or session.get("last_message_at") != last_str
+        ):
+            return
+
+        # 概率判定：未命中则仅更新时间戳，不触发
+        if random.random() > probability:
+            session["last_message_at"] = _shanghai_now_iso()
+            self._mark_dirty()
+            return
+
+        reason = (
+            f"用户已 {int(elapsed_min)} 分钟未发消息（超时阈值 {timeout_min} 分钟）"
+        )
+        gen = self._notification_generation_start(key)
+        if self._spawn_auto(
+            key, self._auto_timeout_trigger(key, reason, session.get("umo"), gen)
+        ):
+            session["last_message_at"] = _shanghai_now_iso()
+            self._mark_dirty()
+            await self._save_registry()
+
     # 生命周期
 
     async def close(self):
-        """关闭所有后台任务，最终 flush 脏数据。"""
+        """关闭所有后台任务，等待其退出后最终 flush 脏数据。"""
+        self._closed = True
         self._running = False
-        for task in self._scheduled_tasks.values():
-            task.cancel()
-        self._scheduled_tasks.clear()
+        pending: list[asyncio.Task] = []
         for task in self._cooldown_wakeup_tasks.values():
             task.cancel()
+            pending.append(task)
         self._cooldown_wakeup_tasks.clear()
         for task in self._judge_window_tasks.values():
             task.cancel()
+            pending.append(task)
         self._judge_window_tasks.clear()
+        for task in self._auto_tasks.values():
+            task.cancel()
+            pending.append(task)
+        self._auto_tasks.clear()
         if self._monitor_task and not self._monitor_task.done():
             self._monitor_task.cancel()
+            pending.append(self._monitor_task)
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
         await self._flush_registry()
         logger.info("[Proactive] 已关闭")
