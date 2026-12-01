@@ -26,13 +26,18 @@ from typing import Any
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent
-from astrbot.core.i18n import get_config_locale
 from astrbot.core.message.message_event_result import MessageEventResult
 from astrbot.core.star.filter.command import CommandFilter
 from astrbot.core.star.filter.command_group import CommandGroupFilter
 from astrbot.core.star.filter.permission import PermissionType, PermissionTypeFilter
 from astrbot.core.star.star import star_map
 from astrbot.core.star.star_handler import EventType, star_handlers_registry
+
+try:
+    from astrbot.core.i18n import get_config_locale
+except ImportError:
+    # AstrBot 4.29.x has no core localization module.
+    get_config_locale = None
 
 _DEFAULT_LOCALE = "zh-CN"
 
@@ -64,7 +69,7 @@ class CommandDispatcher:
     @staticmethod
     def _resolve_locale(cfg: Any) -> str:
         """与会话配置档一致的本地化语言；无法确定时退回 zh-CN。"""
-        if cfg is None:
+        if cfg is None or get_config_locale is None:
             return _DEFAULT_LOCALE
         try:
             return get_config_locale(cfg)
@@ -456,9 +461,13 @@ class CommandDispatcher:
         params: dict = {}
         if handler_params:
             try:
-                params = cmd_filter.validate_and_convert_params(
-                    params_list, handler_params, locale=self._resolve_locale(cfg)
-                )
+                parse_params = cmd_filter.validate_and_convert_params
+                if "locale" in inspect.signature(parse_params).parameters:
+                    params = parse_params(
+                        params_list, handler_params, locale=self._resolve_locale(cfg)
+                    )
+                else:
+                    params = parse_params(params_list, handler_params)
             except ValueError as e:
                 return {
                     "success": False,

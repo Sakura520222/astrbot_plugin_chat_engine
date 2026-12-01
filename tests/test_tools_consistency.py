@@ -18,7 +18,6 @@ import pytest
 
 pytest.importorskip("astrbot.api.event")
 pytest.importorskip("astrbot.core.agent.tool")
-pytest.importorskip("astrbot.core.i18n")
 pytest.importorskip("astrbot.core.message.message_event_result")
 pytest.importorskip("astrbot.core.star.filter.command")
 pytest.importorskip("astrbot.core.star.filter.permission")
