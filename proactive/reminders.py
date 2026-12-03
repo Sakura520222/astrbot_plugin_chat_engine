@@ -52,9 +52,7 @@ class ReminderManager:
             ):
                 continue
             try:
-                sent = await asyncio.wait_for(
-                    self.send(row.umo, f"提醒：{row.text}"), timeout=30
-                )
+                sent = await asyncio.wait_for(self.send(row.umo, row.text), timeout=30)
                 if not sent and now - row.due_at < timedelta(minutes=5):
                     # False means there was no matching adapter; no delivery was attempted.
                     await self.repo.transition(

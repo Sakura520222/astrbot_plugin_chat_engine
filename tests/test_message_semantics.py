@@ -1015,7 +1015,7 @@ async def test_proactive_judge_and_generation_share_context_view(tmp_path):
             "content": f"〔{GROUP_PASSIVE_TAG}｜发送者 Bob(u2)｜直接@Bot 否〕Bob(u2)说：这游戏真难",
         },
         {"role": "user", "message_id": "u1m", "content": "Alice(u1)说：确实"},
-        {"role": "assistant", "content": "〔AI主动发言〕哈哈加油"},
+        {"role": "assistant", "content": "哈哈加油"},
     ]
     mgr, provider, ctx_mgr = make_proactive(tmp_path, messages)
 
@@ -1026,7 +1026,7 @@ async def test_proactive_judge_and_generation_share_context_view(tmp_path):
     assert GROUP_PASSIVE_TAG in judge_view
     assert "[msg:o1]" in judge_view
     assert "[msg:u1m]" in judge_view
-    assert "[assistant]: 〔AI主动发言〕哈哈加油" in judge_view
+    assert "[assistant]: 哈哈加油" in judge_view
 
 
 async def test_proactive_prompts_keep_the_addressee_of_a_followup(tmp_path):
@@ -1081,7 +1081,7 @@ async def test_proactive_send_tags_assistant_message(tmp_path, fenced):
 
     assert '{"message": null}' in provider.calls[0]["system_prompt"]
     assert mgr._context.sent == [reply]
-    assert ctx_mgr.saved == [{"role": "assistant", "content": f"〔AI主动发言〕{reply}"}]
+    assert ctx_mgr.saved == [{"role": "assistant", "content": reply}]
 
 
 @pytest.mark.parametrize(
@@ -1157,9 +1157,7 @@ async def test_ai_judge_only_cools_down_after_valid_reply(
     else:
         assert "Trigger reason" not in provider.text_chat.await_args.kwargs["prompt"]
         assert mgr._context.sent == [reply]
-        assert ctx_mgr.saved == [
-            {"role": "assistant", "content": f"〔AI主动发言〕{reply}"}
-        ]
+        assert ctx_mgr.saved == [{"role": "assistant", "content": reply}]
         mgr._schedule_cooldown_wakeup.assert_called_once_with(key, 300)
 
 

@@ -161,7 +161,7 @@ async def test_pending_reminders_survive_reopen_and_are_not_replayed(database):
         manager = ReminderManager(restarted.utility_repo, send)
         await manager.deliver_due(NOW)
         await manager.deliver_due(NOW)
-        assert sends == [(TOPIC, "提醒：take notes")]
+        assert sends == [(TOPIC, "take notes")]
         rows = await restarted.utility_repo.list_reminders(KEY, umo=TOPIC)
         assert {row.id: row.status for row in rows} == {
             pending: "sent",
@@ -226,7 +226,7 @@ async def test_reminder_claim_is_atomic_and_unknown_is_not_retried(database):
 
     (row,) = await repo.list_reminders(KEY, umo=TOPIC)
     assert (row.id, row.status) == (ident, "unknown")
-    assert attempts == [(TOPIC, "提醒：send once")]
+    assert attempts == [(TOPIC, "send once")]
 
 
 async def test_archive_copy_preserves_live_and_original_records(database):

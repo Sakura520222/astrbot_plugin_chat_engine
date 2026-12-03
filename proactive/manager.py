@@ -870,14 +870,13 @@ class ProactiveManager:
             self._mark_dirty()
             await self._save_registry()
 
-        # 保存到上下文（只存 assistant 回叙，不伪造 user 触发消息，
-        # 避免 [Proactive Reply Trigger] 这类系统标记污染上下文、误导后续判断；
-        # 前缀〔AI主动发言〕为插件可信元数据，区分主动插话与被动应答）
+        # 保存到上下文（只存 assistant 已送达的回复原文，不伪造 user 触发
+        # 消息，也不给回复加任何系统前缀）
         if self._context_mgr:
             try:
                 assistant_msg = {
                     "role": "assistant",
-                    "content": f"〔AI主动发言〕{handed_text}",
+                    "content": handed_text,
                 }
                 await self._context_mgr.append_assistant_message(
                     session_key,
@@ -1244,7 +1243,7 @@ class ProactiveManager:
         prompt = (
             "以下是群聊最近的对话记录（user 为群成员发言，其中〔群聊旁观消息〕"
             "头标注的是未触发回复的旁观发言；assistant 为你之前的回复，"
-            "〔AI主动发言〕标注的是你主动插话的内容）。"
+            "包括你主动插话的内容）。"
             "请判断现在是否适合你（机器人）主动插话：\n\n"
             f"{recent_text}\n\n"
             "只回答 YES 或 NO。"

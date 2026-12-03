@@ -207,7 +207,7 @@ async def test_judge_and_generation_share_one_snapshot(tmp_path):
     """判断与生成共用同一份快照：原始上下文库只读取一次，两阶段提示一致。"""
     messages = [
         {"role": "user", "message_id": "m1", "content": "Alice(u1)说：今天吃什么"},
-        {"role": "assistant", "content": "〔AI主动发言〕火锅"},
+        {"role": "assistant", "content": "火锅"},
     ]
     provider = ScriptedProvider(
         "prov",
@@ -341,7 +341,7 @@ async def test_partial_segment_delivery_stores_only_handed_text(tmp_path):
     assert not await mgr._send_proactive(GROUP_KEY, "r")
 
     assert context.sent == ["一。", "二。"]
-    assert ctx.saved == [{"role": "assistant", "content": "〔AI主动发言〕一。\n二。"}]
+    assert ctx.saved == [{"role": "assistant", "content": "一。\n二。"}]
     # 未完整送达：轮数计数不被重置
     assert session["round_count"] == 2
 
@@ -360,9 +360,7 @@ async def test_full_segment_delivery_returns_receipt(tmp_path):
     assert await mgr._send_proactive(GROUP_KEY, "r")
 
     assert context.sent == ["一。", "二。", "三。"]
-    assert ctx.saved == [
-        {"role": "assistant", "content": "〔AI主动发言〕一。\n二。\n三。"}
-    ]
+    assert ctx.saved == [{"role": "assistant", "content": "一。\n二。\n三。"}]
     assert session["round_count"] == 0
 
 
